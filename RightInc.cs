@@ -10,17 +10,38 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyTitle("RightInc")]
+[assembly: System.Reflection.AssemblyProduct("RightInc")]
+
 static class LoginStart {
- const string Key=@"Software\Microsoft\Windows\CurrentVersion\Run", Name="RightInk";
+ const string Key=@"Software\Microsoft\Windows\CurrentVersion\Run", Name="RightInc";
  static string Command { get { return "\""+Application.ExecutablePath+"\" --background"; } }
  public static bool Registered(){
   using(var key=Registry.CurrentUser.OpenSubKey(Key))
    return key!=null && String.Equals(key.GetValue(Name) as string,Command,StringComparison.OrdinalIgnoreCase);
  }
- public static bool DisabledByWindows(){
+ public static bool DisabledByWindows(){return DisabledByWindows(Name);}
+ static bool DisabledByWindows(string name){
   using(var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run")){
-   var state=key==null?null:key.GetValue(Name) as byte[];
+   var state=key==null?null:key.GetValue(name) as byte[];
    return state!=null && state.Length>0 && (state[0]==3 || state[0]==7);
+  }
+ }
+ // Only migrate the exact, enabled Run command created by the previous
+ // build in this directory. Never change an unrelated or disabled entry.
+ public static void MigratePrevious(){
+  const string oldName="RightInk";
+  string oldCommand="\""+Path.Combine(Application.StartupPath,oldName+".exe")+"\" --background";
+  if(Command.Length>260)return;
+  using(var key=Registry.CurrentUser.OpenSubKey(Key)){
+   if(key==null||!String.Equals(key.GetValue(oldName) as string,oldCommand,StringComparison.OrdinalIgnoreCase)
+      ||key.GetValue(Name)!=null||DisabledByWindows(oldName)||DisabledByWindows())return;
+  }
+  using(var key=Registry.CurrentUser.OpenSubKey(Key,true)){
+   if(key==null||key.GetValue(Name)!=null||
+      !String.Equals(key.GetValue(oldName) as string,oldCommand,StringComparison.OrdinalIgnoreCase))return;
+   key.SetValue(Name,Command,RegistryValueKind.String);
+   if(Registered())key.DeleteValue(oldName,false);
   }
  }
  // A separate, explicit choice is required before moving a shared shortcut.
@@ -37,21 +58,21 @@ static class LoginStart {
    string target=shortcut.TargetPath;
    if(!String.Equals(Path.GetFileName(target),"MouseInc.exe",StringComparison.OrdinalIgnoreCase))
     throw new IOException("快捷方式目标不匹配，未移动。");
-   string dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"RightInk","Backup");
-   string message="RightInk 已启用开机自启。是否同时关闭 MouseInc 自启？\n\n"+target+
+   string dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"RightInc","Backup");
+   string message="RightInc 已启用开机自启。是否同时关闭 MouseInc 自启？\n\n"+target+
     "\n\n这会将所有用户共用的启动快捷方式移至以下目录，保留程序及配置。\n"+dir;
-   if(MessageBox.Show(message,"RightInk",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+   if(MessageBox.Show(message,"RightInc",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
    Directory.CreateDirectory(dir);
    File.Move(path,Path.Combine(dir,"MouseInc-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".lnk"));
    if(File.Exists(path))throw new IOException("快捷方式仍在启动目录中。");
   }catch(Exception ex){
-   MessageBox.Show("RightInk 已启用开机自启。请在任务管理器的“启动”页禁用 MouseInc。\n"+ex.Message,
-    "RightInk",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+   MessageBox.Show("RightInc 已启用开机自启。请在任务管理器的“启动”页禁用 MouseInc。\n"+ex.Message,
+    "RightInc",MessageBoxButtons.OK,MessageBoxIcon.Warning);
   }
  }
  public static void Set(bool enable){
   if(enable){
-   if(Command.Length>260)throw new IOException("程序路径过长，请将 RightInk 移到更短的路径后重试。");
+   if(Command.Length>260)throw new IOException("程序路径过长，请将 RightInc 移到更短的路径后重试。");
    using(var key=Registry.CurrentUser.CreateSubKey(Key))
     key.SetValue(Name,Command,RegistryValueKind.String);
   }else if(Registered()){
@@ -137,7 +158,7 @@ sealed class Layer:NativeWindow,IDisposable {
   if(!shown){ShowWindow(Handle,4);shown=true;}
  }
 }
-partial class Ink:Form {
+partial class RightInc:Form {
  const string U="user32.dll";
  delegate IntPtr Callback(int n,IntPtr w,IntPtr l);
  [DllImport(U,SetLastError=true)] static extern IntPtr SetWindowsHookEx(int id,Callback cb,IntPtr mod,uint thread);
@@ -152,7 +173,7 @@ partial class Ink:Form {
  [DllImport(U)] static extern short GetAsyncKeyState(int key);
  [DllImport(U)] static extern bool SetProcessDPIAware();
  struct Rect {public int x,y,r,b;}
- static string file=Path.Combine(Application.StartupPath,"RightInk.json");
+ static string file=Path.Combine(Application.StartupPath,"RightInc.json");
  Config c; Dictionary<string,Shape> shapes;
  static double Dist(PointF a,PointF b){double x=a.X-b.X,y=a.Y-b.Y;return Math.Sqrt(x*x+y*y);}
  // Uniform, direction-sensitive recognition. Normalize the axes before
@@ -217,7 +238,14 @@ partial class Ink:Form {
  static Point[] Points(Template t){return Enumerable.Range(0,t.Data.Length/2).Select(i=>new Point(t.Data[2*i],t.Data[2*i+1])).ToArray();}
  // Only publish a fully parsed configuration. Never overwrite a concurrent edit.
  string loadedText;
- void LoadConfig(){
+ void LoadConfig(bool upgrade=false){
+  if(upgrade && !File.Exists(file)){
+   string previous=Path.Combine(Application.StartupPath,"RightInk.json");
+   if(File.Exists(previous)){
+    ValidateConfig(ReadOptions(File.ReadAllText(previous)));
+    File.Copy(previous,file,false);
+   }
+  }
   string text=File.ReadAllText(file);
   var a=ReadOptions(text);
   shapes=ValidateConfig(a);c=a;loadedText=text;
@@ -337,7 +365,7 @@ partial class Ink:Form {
  sealed class Editor:Form {
   public static readonly Color orange=Color.FromArgb(228,106,51),muted=Color.FromArgb(92,103,120),edge=Color.FromArgb(222,227,232);
   static readonly Color dark=Color.FromArgb(32,42,55);
-  Ink ink;Config data;string original;int index=-1;
+  RightInc ink;Config data;string original;int index=-1;
   ListBox list=new ListBox();Pad pad=new Pad();
   TextBox title=new TextBox();ComboBox scope=new ComboBox(),kind=new ComboBox();
   HotBox hot=new HotBox();Label heading,notice,total,caption;
@@ -352,11 +380,11 @@ partial class Ink:Form {
    var b=Put(new Button{Text=text,FlatStyle=FlatStyle.Flat,BackColor=primary?orange:Color.White,ForeColor=primary?Color.White:dark,Cursor=Cursors.Hand},x,y,w,34);
    b.FlatAppearance.BorderColor=primary?orange:edge;b.Click+=(s,e)=>click();return b;
   }
-  public Editor(Ink root){
+  public Editor(RightInc root){
    ink=root;original=ink.loadedText;data=ink.c;
    SuspendLayout();AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
    Font=new Font("Microsoft YaHei UI",9.5f);strong=new Font(Font,FontStyle.Bold);small=new Font(Font.FontFamily,8.5f);
-   Text="RightInk  ·  手势设置";Icon=root.Icon;BackColor=Color.White;ForeColor=dark;
+   Text="RightInc  ·  手势设置";Icon=root.Icon;BackColor=Color.White;ForeColor=dark;
    FormBorderStyle=FormBorderStyle.FixedSingle;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
    ClientSize=new Size(804,574);
    Put(new Panel{BackColor=edge},298,0,1,574);
@@ -393,7 +421,7 @@ partial class Ink:Form {
    FormClosing+=(s,e)=>{if(!ink.quitting&&e.CloseReason==CloseReason.UserClosing&&!CanDiscard())e.Cancel=true;};
    ResumeLayout(true);Rebuild(data.Rules.Length==0?-1:0);
   }
-  bool CanDiscard(){return !dirty||MessageBox.Show(this,"放弃尚未保存的更改？","RightInk",MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes;}
+  bool CanDiscard(){return !dirty||MessageBox.Show(this,"放弃尚未保存的更改？","RightInc",MessageBoxButtons.YesNo,MessageBoxIcon.Question)==DialogResult.Yes;}
   void Changed(){if(!loading){dirty=true;save.Enabled=true;}}
   void Browse(){
    using(var dlg=new OpenFileDialog{Filter="应用程序 (*.exe)|*.exe",Title="选择要绑定手势的程序"}){
@@ -443,7 +471,7 @@ partial class Ink:Form {
   bool LongEnough(){return pad.raw.Count>1&&pad.raw.Any(p=>Dist(p,pad.raw[0])>=12);}
   void Warn(string s){notice.ForeColor=Color.Firebrick;notice.Text=s;}
   void RemoveRule(){
-   if(index<0||MessageBox.Show(this,"删除手势「"+data.Rules[index].Name+"」？","RightInk",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
+   if(index<0||MessageBox.Show(this,"删除手势「"+data.Rules[index].Name+"」？","RightInc",MessageBoxButtons.YesNo,MessageBoxIcon.Question)!=DialogResult.Yes)return;
    try{Apply(true);}catch(Exception e){Warn(e.Message);}
   }
   void SaveRule(){try{Apply(false);}catch(Exception e){Warn(e.Message);}}
@@ -607,7 +635,7 @@ partial class Ink:Form {
   tray.Visible=false;ClearStroke();Application.ExitThread();
  }
  void InitPanel(){
-  Text="RightInk  ·  右键手势";FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;
+  Text="RightInc  ·  右键手势";FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;
   MinimizeBox=false;StartPosition=FormStartPosition.CenterScreen;
   AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
   Font=new Font("Microsoft YaHei UI",9f);ClientSize=new Size(385,168);BackColor=Color.White;
@@ -623,7 +651,7 @@ partial class Ink:Form {
   Controls.AddRange(new Control[]{status,hint,login,rulesButton,toggle,edit,exit});
   FormClosing+=(s,e)=>{if(!quitting&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;Hide();}};
   var menu=new ContextMenuStrip();
-  menu.Items.Add("打开 RightInk",null,(s,e)=>OpenPanel());
+  menu.Items.Add("打开 RightInc",null,(s,e)=>OpenPanel());
   var pause=manual=new ToolStripMenuItem("手动暂停"){CheckOnClick=true};
   menu.Items.Add(pause);menu.Items.Add("手势设置",null,(s,e)=>Settings());
   menu.Items.Add("自动暂停与排除…",null,(s,e)=>ShowExclusions());
@@ -648,10 +676,10 @@ partial class Ink:Form {
     bool enable=!LoginStart.Registered() || LoginStart.DisabledByWindows();
     LoginStart.Set(enable);
     if(enable && LoginStart.DisabledByWindows())
-     MessageBox.Show("请在 Windows 设置 → 应用 → 启动中启用 RightInk。","RightInk");
+     MessageBox.Show("请在 Windows 设置 → 应用 → 启动中启用 RightInc。","RightInc");
     else if(enable)LoginStart.OfferMigration();
    }catch(Exception ex){
-    MessageBox.Show("无法更改开机自启。\n"+ex.Message,"RightInk",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+    MessageBox.Show("无法更改开机自启。\n"+ex.Message,"RightInc",MessageBoxButtons.OK,MessageBoxIcon.Warning);
    }finally{refreshLogin();}
   };
   startup.Click+=toggleLogin;login.Click+=toggleLogin;
@@ -665,7 +693,7 @@ partial class Ink:Form {
    if(status.Text!=text){
     status.Text=text;
     status.ForeColor=hookReady && reason.Length==0?Color.FromArgb(17,123,91):Color.DimGray;
-    string tooltip="RightInk · "+text;
+    string tooltip="RightInc · "+text;
     tray.Text=tooltip.Length>62?tooltip.Substring(0,61)+"…":tooltip;
    }
   };
@@ -694,7 +722,7 @@ partial class Ink:Form {
     if(time!=modified){
      modified=time;
      try{if(File.ReadAllText(file)!=loadedText){LoadConfig();UpdateContext();}}
-     catch{tray.ShowBalloonTip(3000,"RightInk","配置有误，仍使用上次设置",ToolTipIcon.Warning);}
+     catch{tray.ShowBalloonTip(3000,"RightInc","配置有误，仍使用上次设置",ToolTipIcon.Warning);}
     }
    }
   };
@@ -761,28 +789,34 @@ partial class Ink:Form {
    if(!System.Threading.Mutex.TryOpenExisting(previous,out existing))return;
    existing.Dispose();System.Threading.Thread.Sleep(50);
   }
-  throw new Exception("旧版仍在退出。请稍后再次启动 RightInk。");
+  throw new Exception("旧版仍在退出。请稍后再次启动 RightInc。");
  }
  [STAThread] static int Main(string[] args){
   SetProcessDPIAware();Application.EnableVisualStyles();
   bool test=args.Contains("--test"),exit=args.Contains("--exit"),bg=args.Contains("--background");
   try{
-   if(test){using(var f=new Ink()){f.LoadConfig();if(args.Contains("--regression")){f.Check();f.CheckZ();}f.Start(true,true);}return 0;}
+   if(test){using(var f=new RightInc()){f.LoadConfig();if(args.Contains("--regression")){f.Check();f.CheckZ();}f.Start(true,true);}return 0;}
    string sid=System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
-   string id="Local\\RightInk.v6."+sid;
+   string id="Local\\RightInc."+sid;
    bool first;
    using(var mutex=new System.Threading.Mutex(false,id,out first))
    using(var open=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,id+".open"))
    using(var quit=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,id+".quit")){
     if(exit){if(!first)quit.Set();return 0;}
     if(!first){if(!bg)open.Set();return 0;}
-    if(Process.GetProcessesByName("MouseInc").Length>0){MessageBox.Show("请先从托盘退出 MouseInc，再启动 RightInk。","RightInk");return 2;}
-    using(var f=new Ink()){
+    if(Process.GetProcessesByName("MouseInc").Length>0){MessageBox.Show("请先从托盘退出 MouseInc，再启动 RightInc。","RightInc");return 2;}
+    using(var f=new RightInc()){
      f.openSignal=open;f.quitSignal=quit;
-     f.LoadConfig();ClosePrevious("Local\\RightInk.v5."+sid);ClosePrevious("Local\\RightInk.v4."+sid);ClosePrevious("Local\\RightInk.v3."+sid);f.Start(false,bg);
+     f.LoadConfig(true);
+     foreach(int version in new[]{6,5,4,3})ClosePrevious("Local\\RightInk.v"+version+"."+sid);
+     try{LoginStart.MigratePrevious();}
+     catch(Exception e){
+      if(!bg)MessageBox.Show("未能迁移开机自启，请在托盘菜单中检查。\n"+e.Message,"RightInc");
+     }
+     f.Start(false,bg);
     }
    }
    return 0;
-  }catch(Exception ex){if(test||bg)Console.Error.WriteLine(ex);else MessageBox.Show(ex.Message,"RightInk");return 1;}
+  }catch(Exception ex){if(test||bg)Console.Error.WriteLine(ex);else MessageBox.Show(ex.Message,"RightInc");return 1;}
  }
 }

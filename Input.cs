@@ -6,7 +6,7 @@ using System.Text;
 using System.Windows.Forms;
 using Thread=System.Threading.Thread;
 
-partial class Ink {
+partial class RightInc {
  [DllImport(U)] static extern bool GetClientRect(IntPtr w,out Rect r);
  [DllImport(U)] static extern bool ClientToScreen(IntPtr w,ref Point p);
  [DllImport(U)] static extern bool IsZoomed(IntPtr w);
@@ -199,11 +199,11 @@ partial class Ink {
     finally{hookReady=false;UnhookWindowsHookEx(hook);hook=IntPtr.Zero;held=false;}
    }
   }catch(Exception ex){
-   Dispatch(()=>{ClearStroke();MessageBox.Show("无法启动鼠标手势，已保留原生右键。\n"+ex.Message,"RightInk");});
+   Dispatch(()=>{ClearStroke();MessageBox.Show("无法启动鼠标手势，已保留原生右键。\n"+ex.Message,"RightInc");});
   }
  }
  void StartInput(){
-  inputThread=new Thread(Pump){IsBackground=true,Name="RightInk mouse"};
+  inputThread=new Thread(Pump){IsBackground=true,Name="RightInc mouse"};
   inputThread.SetApartmentState(System.Threading.ApartmentState.STA);
   inputThread.Start();
  }

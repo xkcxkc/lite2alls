@@ -4,7 +4,7 @@ using System.Linq;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
 
-partial class Ink {
+partial class RightInc {
  static Config ReadOptions(string json){
   var serializer=new JavaScriptSerializer();
   var cfg=serializer.Deserialize<Config>(json);
@@ -23,7 +23,7 @@ partial class Ink {
  void ShowExclusions(){
   if(exclusions!=null && !exclusions.IsDisposed){exclusions.WindowState=FormWindowState.Normal;exclusions.Activate();return;}
   var expected=loadedText;var data=ReadOptions(expected);var previous=recentApp;
-  var f=exclusions=new Form{Text="RightInk  ·  自动暂停",Icon=Icon,StartPosition=FormStartPosition.CenterScreen,
+  var f=exclusions=new Form{Text="RightInc  ·  自动暂停",Icon=Icon,StartPosition=FormStartPosition.CenterScreen,
    FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,BackColor=Color.White};
   f.SuspendLayout();f.AutoScaleMode=AutoScaleMode.Dpi;f.AutoScaleDimensions=new SizeF(96,96);
   f.Font=new Font("Microsoft YaHei UI",9.5f);f.ClientSize=new Size(460,427);
