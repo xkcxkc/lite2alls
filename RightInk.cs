@@ -64,7 +64,7 @@ static class LoginStart {
 class Rule {public string App,Sign,Name,Action;}
 class Template {public string Sign; public int[] Data;}
 class Config {
- public string[] Exclude; public bool IgnoreFullScreen;
+ public int ExclusionVersion; public string[] Exclude; public bool IgnoreFullScreen;
  public int StartDistance,Timeout,Sensitive,Width,FontSize,Offset;
  public string Color,FailColor; public Rule[] Rules; public Template[] Templates;
 }
@@ -137,7 +137,7 @@ sealed class Layer:NativeWindow,IDisposable {
   if(!shown){ShowWindow(Handle,4);shown=true;}
  }
 }
-class Ink:Form {
+partial class Ink:Form {
  const string U="user32.dll";
  delegate IntPtr Callback(int n,IntPtr w,IntPtr l);
  [DllImport(U,SetLastError=true)] static extern IntPtr SetWindowsHookEx(int id,Callback cb,IntPtr mod,uint thread);
@@ -146,7 +146,6 @@ class Ink:Form {
  [DllImport(U)] static extern IntPtr CallNextHookEx(IntPtr h,int n,IntPtr w,IntPtr l);
  [DllImport(U)] static extern IntPtr GetForegroundWindow();
  [DllImport(U)] static extern uint GetWindowThreadProcessId(IntPtr h,out int pid);
- [DllImport(U)] static extern bool GetWindowRect(IntPtr h,out Rect r);
  [DllImport(U)] static extern bool PostMessage(IntPtr h,int msg,IntPtr wp,IntPtr lp);
  [DllImport(U)] static extern void mouse_event(int flags,int x,int y,int data,UIntPtr extra);
  [DllImport(U)] static extern void keybd_event(byte vk,byte scan,int flags,UIntPtr extra);
@@ -220,7 +219,7 @@ class Ink:Form {
  string loadedText;
  void LoadConfig(){
   string text=File.ReadAllText(file);
-  var a=new JavaScriptSerializer().Deserialize<Config>(text);
+  var a=ReadOptions(text);
   shapes=ValidateConfig(a);c=a;loadedText=text;
  }
  static Dictionary<string,Shape> ValidateConfig(Config a){
@@ -449,7 +448,7 @@ class Ink:Form {
   }
   void SaveRule(){try{Apply(false);}catch(Exception e){Warn(e.Message);}}
   void Apply(bool deleting){
-   var next=new JavaScriptSerializer().Deserialize<Config>(original);
+   var next=ReadOptions(original);
    var rules=next.Rules.ToList();var templates=next.Templates.ToList();
    Rule old=index<0?null:rules[index];int n=index<0?rules.Count:index;
    if(old!=null)rules.RemoveAt(index);
@@ -496,48 +495,11 @@ class Ink:Form {
   foreach(byte k in keys)keybd_event(k,0,0,UIntPtr.Zero);
   foreach(byte k in keys.Reverse())keybd_event(k,0,2,UIntPtr.Zero);
  }
- bool Allowed(){
-  target=GetForegroundWindow();int pid;GetWindowThreadProcessId(target,out pid);
-  using(var proc=Process.GetProcessById(pid))app=proc.ProcessName+".exe";
-  if(c.Exclude.Contains(app,StringComparer.OrdinalIgnoreCase))return false;
-  Rect r;var b=Screen.FromHandle(target).Bounds;
-  return !(c.IgnoreFullScreen&&GetWindowRect(target,out r)&&r.x<=b.Left&&r.y<=b.Top&&r.r>=b.Right&&r.b>=b.Bottom);
- }
  readonly List<Point> path=new List<Point>();
- Callback callback;IntPtr hook,target;string app;bool held,drawing,paused;
- Timer refresh=new Timer{Interval=15};
- Timer timer=new Timer();NotifyIcon tray; Rule result;
- void ClearStroke(){refresh.Stop();timer.Stop();held=drawing=false;path.Clear();previousText=null;trace.HideLayer();label.HideLayer();}
- void TimeoutStroke(){
-  if(drawing||!held)return;
-  ClearStroke();
-  mouse_event(8,0,0,0,UIntPtr.Zero);
- }
- void AddPoint(Point p){
-  if(p==path.Last())return;
-  if(!drawing&&Dist(p,path[0])<c.StartDistance)return;
-  if(!drawing){timer.Stop();drawing=true;}
-  if(!refresh.Enabled)refresh.Start();
-  path.Add(p);
- }
- IntPtr Hook(int n,IntPtr w,IntPtr l){
-  int m=(int)w;
-  if(n>=0&&(held||m==516)&& (Marshal.ReadInt32(l,12)&1)==0){
-   Point p=new Point(Marshal.ReadInt32(l),Marshal.ReadInt32(l,4));
-   if(m==516&&!held&&!paused&&GetAsyncKeyState(1)>=0){
-    try{if(!IsControl(p)&&Allowed()){
-     held=true;path.Add(p);timer.Interval=c.Timeout;timer.Start();return (IntPtr)1;
-    }}catch{ClearStroke();}
-   }else if(held&&m==512){AddPoint(p);}
-   else if(held&&m==517){
-    AddPoint(p);var pts=path.ToArray();var h=target;var name=app;
-    ClearStroke();
-    if(pts.Length==1){mouse_event(8,0,0,0,UIntPtr.Zero);mouse_event(16,0,0,0,UIntPtr.Zero);}
-    else BeginInvoke((Action)(()=>Run(Match(pts,name),h)));
-    return (IntPtr)1;
-   }
-  }
-  return CallNextHookEx(hook,n,w,l);
+ bool paused;
+ NotifyIcon tray;Rule result;
+ void ClearStroke(){
+  path.Clear();previousText=null;trace.HideLayer();label.HideLayer();
  }
  Layer trace,label;
  string previousText;Rectangle previousBounds;
@@ -618,16 +580,6 @@ class Ink:Form {
  [DllImport(U,CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder text,int capacity);
  [DllImport(U)] static extern bool DestroyIcon(IntPtr icon);
  static readonly int ownId=Process.GetCurrentProcess().Id;
- static bool IsControl(Point p){
-  IntPtr w=GetAncestor(WindowFromPoint(p),2);int pid;GetWindowThreadProcessId(w,out pid);
-  if(pid==ownId)return true;
-  var name=new System.Text.StringBuilder(96);GetClassName(w,name,name.Capacity);
-  switch(name.ToString()){
-   case "Shell_TrayWnd":case "Shell_SecondaryTrayWnd":case "NotifyIconOverflowWindow":
-   case "TopLevelWindowForOverflowXamlIsland":case "#32768":return true;
-  }
-  return false;
- }
  static Icon MakeIcon(){
   using(var bmp=new Bitmap(48,48))
   using(var g=Graphics.FromImage(bmp))
@@ -651,27 +603,30 @@ class Ink:Form {
  void Quit(){
   if(quitting)return;
   quitting=true;
-  if(hook!=IntPtr.Zero){UnhookWindowsHookEx(hook);hook=IntPtr.Zero;}
+  stopping=true;
   tray.Visible=false;ClearStroke();Application.ExitThread();
  }
  void InitPanel(){
   Text="RightInk  ·  右键手势";FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;
   MinimizeBox=false;StartPosition=FormStartPosition.CenterScreen;
   AutoScaleMode=AutoScaleMode.Dpi;AutoScaleDimensions=new SizeF(96,96);
-  Font=new Font("Microsoft YaHei UI",9f);ClientSize=new Size(352,152);BackColor=Color.White;
+  Font=new Font("Microsoft YaHei UI",9f);ClientSize=new Size(385,168);BackColor=Color.White;
   Icon=MakeIcon();
-  var status=new Label{Left=20,Top=17,Width=315,Height=30,Font=new Font(Font.FontFamily,12,FontStyle.Bold)};
-  var hint=new Label{Text="关闭此窗口后手势仍生效。双击程序可再次打开。",Left=20,Top=47,Width=320,Height=22,ForeColor=Color.DimGray};
-  var toggle=new Button{Left=20,Top=98,Width=95,Height=33};
-  var edit=new Button{Text="手势设置",Left=127,Top=98,Width=95,Height=33};
-  var exit=new Button{Text="退出程序",Left=234,Top=98,Width=95,Height=33};
+  var status=new Label{Left=20,Top=17,Width=346,Height=30,AutoEllipsis=true,Font=new Font(Font.FontFamily,12,FontStyle.Bold)};
+  var hint=new Label{Text="关闭此窗口后手势仍生效。双击程序可再次打开。",Left=20,Top=47,Width=346,Height=22,ForeColor=Color.DimGray};
+  var toggle=new Button{Left=20,Top=114,Width=105,Height=33};
+  var edit=new Button{Text="手势设置",Left=140,Top=114,Width=105,Height=33};
+  var exit=new Button{Text="退出程序",Left=260,Top=114,Width=105,Height=33};
   var login=new CheckBox{Text="开机自启",Left=21,Top=70,AutoSize=true,AutoCheck=false};
-  Controls.AddRange(new Control[]{status,hint,login,toggle,edit,exit});
+  var rulesButton=new Button{Text="自动暂停与排除…",Left=231,Top=68,Width=134,Height=32};
+  rulesButton.Click+=(s,e)=>ShowExclusions();
+  Controls.AddRange(new Control[]{status,hint,login,rulesButton,toggle,edit,exit});
   FormClosing+=(s,e)=>{if(!quitting&&e.CloseReason==CloseReason.UserClosing){e.Cancel=true;Hide();}};
   var menu=new ContextMenuStrip();
   menu.Items.Add("打开 RightInk",null,(s,e)=>OpenPanel());
-  var pause=new ToolStripMenuItem("暂停手势"){CheckOnClick=true};
+  var pause=manual=new ToolStripMenuItem("手动暂停"){CheckOnClick=true};
   menu.Items.Add(pause);menu.Items.Add("手势设置",null,(s,e)=>Settings());
+  menu.Items.Add("自动暂停与排除…",null,(s,e)=>ShowExclusions());
   var startup=new ToolStripMenuItem("开机自启");
   menu.Items.Add(startup);
   Action refreshLogin=()=>{
@@ -679,7 +634,8 @@ class Ink:Form {
     bool registered=LoginStart.Registered();
     bool blocked=registered && LoginStart.DisabledByWindows();
     login.Checked=startup.Checked=registered && !blocked;
-    login.Text=startup.Text=blocked?"开机自启（Windows 已禁用）":"开机自启";
+    login.Text=blocked?"开机自启（系统已禁用）":"开机自启";
+    startup.Text=blocked?"开机自启（Windows 已禁用）":"开机自启";
     login.Enabled=startup.Enabled=true;
    }catch{
     login.Checked=startup.Checked=false;
@@ -703,52 +659,62 @@ class Ink:Form {
   refreshLogin();
   menu.Items.Add(new ToolStripSeparator());menu.Items.Add("退出程序",null,(s,e)=>Quit());
   tray=new NotifyIcon{Icon=Icon,ContextMenuStrip=menu};
-  Action sync=()=>{
-   paused=pause.Checked;toggle.Text=paused?"恢复手势":"暂停手势";
-   status.Text=paused?"右键手势已暂停":"右键手势已开启";
-   status.ForeColor=paused?Color.DimGray:Color.FromArgb(17,123,91);
-   tray.Text="RightInk · "+status.Text;
+  showState=()=>{
+   string reason=current==null?"":current.Reason;
+   string text=!hookReady?"手势未就绪":reason.Length==0?"右键手势已开启":reason;
+   if(status.Text!=text){
+    status.Text=text;
+    status.ForeColor=hookReady && reason.Length==0?Color.FromArgb(17,123,91):Color.DimGray;
+    string tooltip="RightInk · "+text;
+    tray.Text=tooltip.Length>62?tooltip.Substring(0,61)+"…":tooltip;
+   }
   };
-  pause.CheckedChanged+=(s,e)=>sync();toggle.Click+=(s,e)=>pause.Checked=!pause.Checked;
+  pause.CheckedChanged+=(s,e)=>{
+   paused=pause.Checked;toggle.Text=paused?"恢复手势":"手动暂停";
+   UpdateContext();
+  };
+  toggle.Click+=(s,e)=>pause.Checked=!pause.Checked;
   exit.Click+=(s,e)=>Quit();edit.Click+=(s,e)=>Settings();
   tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)OpenPanel();};
-  sync();
+  toggle.Text="手动暂停";showState();
  }
  void Start(bool smoke,bool background){
   trace=new Layer();label=new Layer();
   InitPanel();
-  var handle=Handle;timer.Tick+=(s,e)=>TimeoutStroke();
-  DateTime modified=File.GetLastWriteTimeUtc(file);int last=0;
-  int tick=0;var reload=new Timer{Interval=200};
-  refresh.Tick+=(s,e)=>{
-   refresh.Stop();
-   if(drawing&&(previousText==null||last!=path.Count)){
-    last=path.Count;result=Match(path.ToArray(),app);
-    try{Render(false);}catch{trace.HideLayer();label.HideLayer();previousText=null;}
-   }else if(!drawing)last=0;
-  };
+  var handle=Handle;
+  DateTime modified=File.GetLastWriteTimeUtc(file);
+  int tick=0;var reload=new Timer{Interval=150};
   reload.Tick+=(s,e)=>{
    if(quitSignal.WaitOne(0)){Quit();return;}
    if(openSignal.WaitOne(0))OpenPanel();
-   if(++tick<5)return;tick=0;
+   UpdateContext();
+   if(++tick<7)return;tick=0;
    if(!held){
     var time=File.GetLastWriteTimeUtc(file);
     if(time!=modified){
      modified=time;
-     try{if(File.ReadAllText(file)!=loadedText)LoadConfig();tray.Text="RightInk · 右键手势";}
-     catch{tray.Text="配置有误，仍使用上次设置";tray.ShowBalloonTip(3000,"RightInk",tray.Text,ToolTipIcon.Warning);}
+     try{if(File.ReadAllText(file)!=loadedText){LoadConfig();UpdateContext();}}
+     catch{tray.ShowBalloonTip(3000,"RightInk","配置有误，仍使用上次设置",ToolTipIcon.Warning);}
     }
    }
   };
-  if(smoke){
-   held=true;path.Add(Sample()[0]);timer.Interval=c.Timeout;timer.Start();foreach(var pt in Sample().Skip(1))AddPoint(pt);TimeoutStroke();if(!drawing||!held||timer.Enabled)throw new Exception("hold");result=Match(path.ToArray(),"test");
-   Render(true);ClearStroke();reload.Dispose();refresh.Dispose();timer.Dispose();tray.Dispose();trace.Dispose();label.Dispose();return;
-  }
-  callback=Hook;hook=SetWindowsHookEx(14,callback,GetModuleHandle(null),0);
   try{
-   if(hook==IntPtr.Zero)throw new System.ComponentModel.Win32Exception();
+   if(smoke){
+    var test=new StrokeBuffer();test.Points.Add(Sample()[0]);
+    foreach(var pt in Sample().Skip(1))test.Append(pt,c.StartDistance);
+    if(!test.Drawing)throw new Exception("stroke");
+    path.AddRange(test.Points);result=Match(path.ToArray(),"test");Render(true);ClearStroke();return;
+   }
+   hotkeySet=RegisterHotKey(handle,Hotkey,0x4003,0x4D);
+   manual.ShortcutKeyDisplayString=hotkeySet?"Ctrl+Alt+M":"快捷键被占用";
+   UpdateContext();StartInput();
    tray.Visible=true;reload.Start();if(!background)OpenPanel();Application.Run();
-  }finally{if(hook!=IntPtr.Zero)UnhookWindowsHookEx(hook);trace.Dispose();label.Dispose();reload.Dispose();refresh.Dispose();timer.Dispose();tray.Dispose();}
+  }finally{
+   stopping=true;reload.Dispose();
+   if(hotkeySet)UnregisterHotKey(handle,Hotkey);
+   if(inputThread!=null)inputThread.Join(700);
+   trace.Dispose();label.Dispose();tray.Dispose();
+  }
  }
  void Variations(){
   var rng=new Random(42);
@@ -803,7 +769,7 @@ class Ink:Form {
   try{
    if(test){using(var f=new Ink()){f.LoadConfig();if(args.Contains("--regression")){f.Check();f.CheckZ();}f.Start(true,true);}return 0;}
    string sid=System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
-   string id="Local\\RightInk.v5."+sid;
+   string id="Local\\RightInk.v6."+sid;
    bool first;
    using(var mutex=new System.Threading.Mutex(false,id,out first))
    using(var open=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,id+".open"))
@@ -813,13 +779,10 @@ class Ink:Form {
     if(Process.GetProcessesByName("MouseInc").Length>0){MessageBox.Show("请先从托盘退出 MouseInc，再启动 RightInk。","RightInk");return 2;}
     using(var f=new Ink()){
      f.openSignal=open;f.quitSignal=quit;
-     f.LoadConfig();ClosePrevious("Local\\RightInk.v4."+sid);ClosePrevious("Local\\RightInk.v3."+sid);f.Start(false,bg);
+     f.LoadConfig();ClosePrevious("Local\\RightInk.v5."+sid);ClosePrevious("Local\\RightInk.v4."+sid);ClosePrevious("Local\\RightInk.v3."+sid);f.Start(false,bg);
     }
    }
    return 0;
   }catch(Exception ex){if(test||bg)Console.Error.WriteLine(ex);else MessageBox.Show(ex.Message,"RightInk");return 1;}
  }
 }
-
-
-

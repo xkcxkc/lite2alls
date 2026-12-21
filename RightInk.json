@@ -1,6 +1,7 @@
 {
   "Exclude": [
-    "Photoshop.exe"
+    "Photoshop.exe",
+    "GeekDesk.exe"
   ],
   "IgnoreFullScreen": true,
   "StartDistance": 5,
@@ -164,5 +165,6 @@
       ],
       "Sign": "Z"
     }
-  ]
+  ],
+  "ExclusionVersion": 1
 }
