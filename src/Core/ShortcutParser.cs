@@ -49,6 +49,7 @@ namespace Lite2alls.Core
             switch (actionType)
             {
                 case GestureActionType.ToggleLauncher:
+                case GestureActionType.ToggleQuickSearch:
                 case GestureActionType.OpenSettings:
                 case GestureActionType.QuickPeekSelected: return true;
                 case GestureActionType.LaunchApp: return !string.IsNullOrWhiteSpace(actionValue);

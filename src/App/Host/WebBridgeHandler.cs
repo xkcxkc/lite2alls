@@ -131,8 +131,9 @@ namespace Lite2alls.App
             switch (method)
             {
                 case "getState": return host.ClientState();
+                case "getSearchIndexStatus": return host.Controller.GetSearchIndexStatus();
                 case "refreshBackdrop": return host.RefreshBackdrop();
-                case "getStartupStatus": return LoginStartupManager.GetStatus();
+                case "getStartupStatus": return host.Preview ? new StartupStatus() : LoginStartupManager.GetStatus();
                 case "testGestureStroke":
                     double[] points = host.Json.ConvertToType<double[]>(p["points"]);
                     if (points.Length < 4 || points.Length % 2 != 0) throw new ArgumentException("轨迹坐标不完整");
@@ -155,6 +156,14 @@ namespace Lite2alls.App
                     return LoginStartupManager.MigrateLegacyStartup();
                 case "previewGeekDeskImport": return GeekDeskNrbfReader.Preview(ImportPath(p, true));
                 case "pickFile": return Pick(Text(p, "kind"));
+                case "pickFolder":
+                    return host.WithDialog(delegate
+                    {
+                        using (var dialog = new FolderBrowserDialog { Description = "选择快速搜索目录", ShowNewFolderButton = false })
+                            return dialog.ShowDialog(host) == DialogResult.OK ? dialog.SelectedPath : null;
+                    });
+                case "openQuickSearch": host.Controller.OpenQuickSearch(); return true;
+                case "rebuildSearchIndex": host.Controller.RebuildSearchIndex(); return true;
                 case "pickIcon": return IconFor(Pick("icon"));
                 case "launchApp": return host.Controller.Launch(Find(host.State, Required(p, "appId")));
                 case "openQuickPeekRecent": host.Controller.OpenQuickPeekRecent(); return true;
@@ -229,6 +238,11 @@ namespace Lite2alls.App
             switch (method)
             {
                 case "saveGlassSettings": next.Glass = Patch(next.Glass, p); break;
+                case "saveQuickSearchSettings":
+                    next.Search = Patch(next.Search, p, "RecentOpened");
+                    next.Search.Normalize();
+                    result = next.Search;
+                    break;
                 case "saveGestureSettings": next.Gesture = Patch(gesture, p, "Rules", "Templates"); break;
                 case "saveLauncherSettings": next.Launcher = Patch(launcher, p, "Categories"); break;
                 case "savePeekSettings":

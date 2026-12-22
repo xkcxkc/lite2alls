@@ -58,7 +58,7 @@ function checkGlass() {
 }
 
 walk();
-for (const entry of ['index.html', 'peek.html']) {
+for (const entry of ['index.html', 'peek.html', 'search.html']) {
   const html = read(entry);
   if (!/<script\b[^>]*\bsrc\s*=/i.test(html)) errors.push(entry + ' 缺少脚本引用');
   if (!/<link\b[^>]*\brel\s*=\s*["']stylesheet["']/i.test(html)) errors.push(entry + ' 缺少样式表引用');

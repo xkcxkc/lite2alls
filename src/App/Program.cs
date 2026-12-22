@@ -4,6 +4,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
@@ -108,6 +109,7 @@ namespace Lite2alls.App
 
             string sampleDir = Path.Combine(paths.Root, "samples");
             ScreenshotSamples.Create(sampleDir);
+            TestSearch(paths, sampleDir);
             Check(Directory.Exists(Path.Combine(sampleDir, "Gallery")), "ScreenshotSamples gallery");
 
             using (var capture = new BackdropCapture())
@@ -158,6 +160,69 @@ namespace Lite2alls.App
             Check(!string.IsNullOrEmpty(version), "WebView2 Runtime " + version);
         }
 
+        private static void TestSearch(AppPaths paths, string root)
+        {
+            Check(SingleInstanceIpc.ValidArgs(new[] { "--search" }) && SingleInstanceIpc.ValidArgs(new[] { "--search-settings" })
+                && ShortcutParser.ValidateAction(GestureActionType.ToggleQuickSearch, null, "*"), "QuickSearch IPC + gesture");
+            var settings = new SearchSettings();
+            settings.CustomRoots.Add(Path.Combine(root, "Gallery"));
+            settings.CustomRoots.Add(root);
+            var roots = SearchRootResolver.Resolve(settings);
+            Check(roots.Count == 1 && roots[0] == root, "Nested search roots");
+            string ignored = Directory.CreateDirectory(Path.Combine(root, "node_modules")).FullName;
+            File.WriteAllText(Path.Combine(ignored, "ignored-file.txt"), "");
+            string hidden = Path.Combine(root, "hidden-file.txt");
+            File.WriteAllText(hidden, "");
+            File.SetAttributes(hidden, FileAttributes.Hidden);
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var index = Win32DirectoryScanner.Scan(roots, settings, CancellationToken.None);
+            timer.Stop();
+            Console.WriteLine("SCAN {0} files {1} folders {2} bytes {3:F2} ms",
+                index.FileCount, index.FolderCount, index.EstimatedMemoryBytes, timer.Elapsed.TotalMilliseconds);
+            Func<CompactFileIndex, string, bool> found = (snapshot, query) =>
+                SearchQueryEngine.Search(snapshot, null, settings, query, "file").Count > 0;
+            Check(found(index, "floorplan") && found(index, "暮色") && found(index, "ms") &&
+                !found(index, "ignored-file") && !found(index, "hidden-file"), "Win32 scan + Chinese + initials + exclusions");
+            index.SaveBinary(paths.SearchIndexPath, "samples");
+            var loaded = new CompactFileIndex();
+            Check(loaded.TryLoadBinary(paths.SearchIndexPath, "samples") && found(loaded, "ms") &&
+                loaded.FileCount == index.FileCount, "Search binary round trip");
+            using (var provider = new DirectoryIndexProvider(paths, Console.WriteLine, null))
+            {
+                provider.Start(settings);
+                Check(SpinWait.SpinUntil(() => !provider.Status.Scanning, 8000) && found(provider.Snapshot, "floorplan"),
+                    "DirectoryScanner refresh");
+                string a = Path.Combine(root, "watch-first.txt"), b = Path.Combine(root, "watch-second.txt");
+                File.WriteAllText(a, "");
+                Check(SpinWait.SpinUntil(() => found(provider.Snapshot, "watch-first"), 5000), "Watcher create");
+                File.Move(a, b);
+                Check(SpinWait.SpinUntil(() => found(provider.Snapshot, "watch-second") &&
+                    !found(provider.Snapshot, "watch-first"), 5000), "Watcher rename");
+                File.Delete(b);
+                Check(SpinWait.SpinUntil(() => !found(provider.Snapshot, "watch-second"), 5000), "Watcher delete");
+                settings.Enabled = false;
+                provider.Reload(settings);
+                Check(provider.Snapshot.Empty && !provider.Status.Enabled, "Search disabled");
+            }
+
+            // 只在内存里构造规模样本，不枚举个人磁盘。
+            var large = new CompactFileIndex();
+            DateTime now = DateTime.UtcNow;
+            int first = large.AddEntry(-1, root, true, now);
+            for (int i = 0; i < 1000; i++)
+            {
+                int dir = large.AddEntry(first, "Gallery" + i, true, now);
+                for (int n = 0; n < 200; n++)
+                    large.AddEntry(dir, (n % 5 == 0 ? "暮色湖畔" : "landscape") + n + ".png", false, now);
+            }
+            timer.Restart();
+            var hits = SearchQueryEngine.Search(large, null, new SearchSettings(), "landscape17", "file");
+            timer.Stop();
+            Check(hits.Count == 40, "Search 200000 Top-K");
+            Console.WriteLine("INDEX 200000 files {0} folders {1} bytes, query {2:F2} ms",
+                large.FolderCount, large.EstimatedMemoryBytes, timer.Elapsed.TotalMilliseconds);
+        }
+
         private static void SaveHud(string output)
         {
             using (var hud = GestureHudWindow.RenderToBitmap("唤起启动台", "LEFT · Lite2alls", true, "#F59E42", 18))
@@ -184,14 +249,9 @@ namespace Lite2alls.App
                 ActionType = GestureActionType.QuickPeekSelected
             });
             var cache = new IconCacheStore(paths);
-            if (File.Exists(WebBridgeHandler.GeekData))
-            {
-                state.Launcher.Categories.Clear();
-                GeekDeskNrbfReader.ImportIntoState(WebBridgeHandler.GeekData, state, cache, false);
-            }
+            // 截图只使用本机系统图标和隔离样例，避免读取用户业务数据。
             if (!state.Launcher.Categories.Any(c => c.Items.Count > 0))
             {
-                state = DefaultStateFactory.CreateDefault();
                 var extractor = new ShellIconExtractor(cache);
                 string[] names = { "记事本", "计算器", "画图", "命令提示符", "任务管理器", "截图工具", "放大镜", "远程桌面" };
                 string[] files = { "notepad", "calc", "mspaint", "cmd", "taskmgr", "SnippingTool", "magnify", "mstsc" };
@@ -219,6 +279,9 @@ namespace Lite2alls.App
             int code = 1;
             using (var app = new Lite2allsController(temp, PreviewState(temp)))
             {
+                var sampleSettings = new SearchSettings();
+                sampleSettings.CustomRoots.Add(samples);
+                app.SetSampleIndex(Win32DirectoryScanner.Scan(sampleSettings.CustomRoots, sampleSettings, CancellationToken.None));
                 var hwnd = app.Launcher.Handle;
                 app.Launcher.BeginInvoke((Action)(async delegate
                 {
@@ -236,6 +299,11 @@ namespace Lite2alls.App
                         if (await Task.WhenAny(peekShots, Task.Delay(60000)) != peekShots)
                             throw new TimeoutException("Peek 截图超时");
                         await peekShots;
+                        app.State.Launcher.Categories[0].Items.Add(new AppEntry {
+                            Name = "暮色湖畔 · 放映", TargetPath = Path.Combine(samples, "demo.html"),
+                            LaunchCount = 10
+                        });
+                        await app.Search.CaptureScreenshotAsync(output);
                         code = 0;
                     }
                     catch (Exception ex) { Console.WriteLine("FAIL " + ex); }
@@ -262,7 +330,7 @@ namespace Lite2alls.App
                 {
                     view = i == 3 ? "settings" : i == 2 ? "gestures" : "launcher",
                     material = i == 1 ? "frosted" : "liquid",
-                    anchor = i == 3 ? "quickpeek" : ""
+                    anchor = i == 3 ? "quicksearch" : ""
                 };
                 string js = "window.__l2aPaint=0; Promise.resolve(window.__lite2allsSetView(" +
                     host.Json.Serialize(req) + ")).then(()=>document.fonts.ready).then(()=>" +

@@ -154,7 +154,8 @@ const saves = {
   Glass:p=>rpc('saveGlassSettings',p),
   Gesture:p=>rpc('saveGestureSettings',p),
   Launcher:p=>rpc('saveLauncherSettings',p),
-  Peek:p=>rpc('savePeekSettings',p)
+  Peek:p=>rpc('savePeekSettings',p),
+  Search:p=>rpc('saveQuickSearchSettings',p)
 };
 const queued = {}, sending = {};
 let saveTimer, saving;

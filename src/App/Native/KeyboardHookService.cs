@@ -10,6 +10,15 @@ namespace Lite2alls.App
     internal sealed class KeyboardHookService : IDisposable
     {
         internal const int TriggerMessage = 0x8000 + 41;
+        internal const int SearchTriggerMessage = 0x8000 + 42;
+        internal const int ExplorerTypeMessage = 0x8000 + 43;
+        [DllImport("user32.dll")]
+        private static extern short GetKeyState(int vk);
+        private readonly DoubleCtrlDetector detector = new DoubleCtrlDetector();
+        private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
+        private readonly IntPtr searchHost;
+        private volatile bool searchEnabled, explorerTypeToSearch;
+        private volatile int interval;
         internal volatile bool Showing, Suppressed, InputFocused, AllowHorizontalArrows, AllowVerticalArrows;
         private volatile bool enabled, recording, navigation, stopped;
         private volatile HotkeySpec hotkey;
@@ -19,11 +28,13 @@ namespace Lite2alls.App
         private IntPtr hook;
         private int lastToggle;
 
-        internal KeyboardHookService(IntPtr hwnd, PeekSettings settings)
+        internal KeyboardHookService(IntPtr hwnd, PeekSettings settings, IntPtr searchWindow, SearchSettings search)
         {
             host = hwnd;
+            searchHost = searchWindow;
             callback = OnKey;
             Reload(settings);
+            ReloadSearch(search);
             var thread = new Thread(Run) { IsBackground = true, Name = "RightPeek.Keyboard" };
             thread.SetApartmentState(ApartmentState.STA);
             thread.Start();
@@ -41,7 +52,23 @@ namespace Lite2alls.App
             if (wasEnabled != enabled) Queue(Reinstall);
         }
 
-        internal void PauseForHotkeyRecording(bool active) { recording = active; }
+        internal void ReloadSearch(SearchSettings settings)
+        {
+            bool changed = searchEnabled != settings.Enabled;
+            if (changed || interval != settings.DoubleCtrlIntervalMs) detector.Reset();
+            interval = settings.DoubleCtrlIntervalMs;
+            explorerTypeToSearch = settings.ExplorerTypeToSearch;
+            searchEnabled = settings.Enabled;
+            if (changed) Queue(Reinstall);
+        }
+
+        internal void NotifyMouseActivity() { if (searchEnabled) detector.OnMouseActivity(); }
+
+        internal void PauseForHotkeyRecording(bool active)
+        {
+            recording = active;
+            detector.Reset();
+        }
 
         private void Run()
         {
@@ -68,7 +95,7 @@ namespace Lite2alls.App
 
         private void Reinstall()
         {
-            if (!enabled || stopped)
+            if ((!enabled && !searchEnabled) || stopped)
             {
                 if (hook != IntPtr.Zero)
                 {
@@ -90,16 +117,39 @@ namespace Lite2alls.App
             catch (InvalidOperationException) { }
         }
 
-        internal void SystemChanged() { Queue(Reinstall); }
+        internal void SystemChanged() { detector.Reset(); Queue(Reinstall); }
 
         private static bool Down(int key) { return W.GetAsyncKeyState(key) < 0; }
 
         private IntPtr OnKey(int code, IntPtr message, IntPtr data)
         {
-            if (code >= 0 && enabled && !recording && !stopped &&
-                (message == (IntPtr)0x100 || message == (IntPtr)0x104) &&
-                (Marshal.ReadInt32(data, 8) & 0x10) == 0 && Dispatch(Marshal.ReadInt32(data)))
-                return (IntPtr)1;
+            if (code >= 0 && !recording && !stopped && (Marshal.ReadInt32(data, 8) & 0x10) == 0)
+            {
+                bool down = message == (IntPtr)0x100 || message == (IntPtr)0x104;
+                bool up = message == (IntPtr)0x101 || message == (IntPtr)0x105;
+                int vk = Marshal.ReadInt32(data);
+                bool ctrl = vk == 0x11 || vk == 0xA2 || vk == 0xA3;
+                if (searchEnabled && (down || up) && detector.OnKey(vk, down, clock.ElapsedMilliseconds, interval))
+                    W.PostMessage(searchHost, SearchTriggerMessage, IntPtr.Zero, W.GetForegroundWindow());
+                if (searchEnabled && down && ctrl && (Down(16) || Down(18) || Down(91) || Down(92) ||
+                    Down(1) || Down(2) || Down(4) || Down(5) || Down(6))) detector.OnMouseActivity();
+                if (down && searchEnabled && explorerTypeToSearch &&
+                    ((vk >= 0x41 && vk <= 0x5A) || (vk >= 0x30 && vk <= 0x39)) &&
+                    !Down(17) && !Down(18) && !Down(91) && !Down(92))
+                {
+                    IntPtr explorer;
+                    bool desktop;
+                    if (ExplorerSelectionService.IsExplorerOrDesktopForeground(out explorer, out desktop) &&
+                        ExplorerSelectionService.IsInFileListSafeToTrigger(explorer))
+                    {
+                        bool upper = Down(16) ^ ((GetKeyState(0x14) & 1) != 0);
+                        int ch = vk >= 0x41 && !upper ? vk + 32 : vk;
+                        if (W.PostMessage(searchHost, ExplorerTypeMessage, (IntPtr)ch, explorer)) return (IntPtr)1;
+                    }
+                }
+                if (enabled && down && !ctrl && Dispatch(vk))
+                    return (IntPtr)1;
+            }
             return W.CallNextHookEx(hook, code, message, data);
         }
 

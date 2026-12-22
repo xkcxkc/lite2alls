@@ -54,7 +54,7 @@ namespace Lite2alls.App
             ApplyWindowRegion();
             if (!Screenshot)
             {
-                hook = new KeyboardHookService(hwnd, Settings);
+                hook = new KeyboardHookService(hwnd, Settings, Controller.Search.Handle, Controller.State.Search);
                 W.WTSRegisterSessionNotification(hwnd, 0);
             }
             LocationChanged += delegate
@@ -348,6 +348,8 @@ namespace Lite2alls.App
         }
 
         internal void Recording(bool value) { if (hook != null) hook.PauseForHotkeyRecording(value); }
+        internal void ReloadSearch() { if (hook != null) hook.ReloadSearch(Controller.State.Search); }
+        internal void NotifyMouseActivity() { if (hook != null) hook.NotifyMouseActivity(); }
 
         private void UpdateArrowFlags()
         {

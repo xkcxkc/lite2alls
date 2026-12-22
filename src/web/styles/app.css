@@ -250,6 +250,17 @@ input[type=range]::-webkit-slider-thumb { appearance:none; width:17px; height:17
 .swatch { background:var(--color)!important; border-radius:50%; padding:0; min-height:23px; width:23px; color:white }
 .swatch[aria-pressed=true] { outline:1.5px solid var(--color); outline-offset:2px }
 #process { width:45% }
+#excluded-dirs { display:block; width:100%; margin:9px 0; padding:9px; resize:vertical; font:12px/1.6 var(--font); color:inherit; background:var(--layer); border:1px solid var(--hair); border-radius:10px }
+#search-roots .inline { justify-content:space-between; padding:5px 1px; gap:10px }
+#search-roots .filepath { overflow-wrap:anywhere; min-width:0 }
+#search-roots button { flex:none }
+#quicksearch .setting { flex-wrap:wrap; gap:6px; padding-block:6px; min-height:42px }
+#quicksearch .inline { flex-wrap:wrap }
+#quicksearch .search-pairs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:32px }
+#quicksearch .search-pairs .setting { border-top:1px solid var(--hair) }
+#search-limit { min-width:112px; padding-block:4px }
+@media (max-width:660px) { #quicksearch .search-pairs { grid-template-columns:1fr } }
+#index-status { overflow-wrap:anywhere }
 .chips { display:flex; gap:6px; flex-wrap:wrap; margin:9px 0 4px }
 .chips button { border-radius:20px; font-size:12px; min-height:28px; overflow:hidden }
 

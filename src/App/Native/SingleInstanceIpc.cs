@@ -52,7 +52,8 @@ namespace Lite2alls.App
             string cmd = args[0];
             if (cmd == "--preview") return args.Length == 2 && !string.IsNullOrWhiteSpace(args[1]);
             return args.Length == 1 && (cmd == "--show" || cmd == "--background" || cmd == "--exit" ||
-                cmd == "--settings" || cmd == "--peek-settings" || cmd == "--toggle");
+                cmd == "--settings" || cmd == "--peek-settings" || cmd == "--toggle" ||
+                cmd == "--search" || cmd == "--search-settings");
         }
 
         public void Start(Action<string[]> receive)

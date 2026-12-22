@@ -5,17 +5,20 @@ namespace Lite2alls.Core
 {
     public sealed class AppState
     {
-        public int SchemaVersion = 2;
+        public const int CurrentSchemaVersion = 3;
+        public int SchemaVersion = CurrentSchemaVersion;
         public LauncherState Launcher = new LauncherState();
         public GlassSettings Glass = new GlassSettings();
         public GestureSettings Gesture = new GestureSettings();
         public PeekSettings Peek = new PeekSettings();
+        public SearchSettings Search = new SearchSettings();
         public List<string> ImportedSources = new List<string>();
 
         public void Normalize()
         {
             bool migrateV1 = SchemaVersion < 2;
-            SchemaVersion = 2;
+            bool migrateSearch = SchemaVersion < 3;
+            SchemaVersion = CurrentSchemaVersion;
             ImportedSources = ImportedSources ?? new List<string>();
             Launcher = Launcher ?? new LauncherState();
             Launcher.Categories = Launcher.Categories ?? new List<CategoryItem>();
@@ -56,6 +59,9 @@ namespace Lite2alls.Core
             PeekSettings p = Peek = Peek ?? new PeekSettings();
             if (migrateV1) p.CloseOnBlur = false;
             p.Normalize();
+            Search = Search ?? new SearchSettings();
+            if (migrateSearch) Search.UpgradeFromV2();
+            Search.Normalize();
         }
 
         internal static int Range(int value, int min, int max, int fallback)
@@ -67,6 +73,56 @@ namespace Lite2alls.Core
         {
             if (double.IsNaN(value) || double.IsInfinity(value)) return fallback;
             return Math.Min(1, Math.Max(0, value));
+        }
+    }
+
+    public sealed class SearchSettings
+    {
+        public bool Enabled = true, IncludeApps = true, IncludeFolders = true, ShowHidden, CloseOnBlur = true;
+        public bool ExplorerTypeToSearch = true, FileDialogDock = true, QuickSwitch = true;
+        public int DoubleCtrlIntervalMs = 360, MaxResults = 40, MaxIndexedFiles = 2000000;
+        public List<string> CustomRoots = new List<string>(), RecentOpened = new List<string>();
+        private static readonly string[] AddedExclusions = {
+            "site-packages", "Code Cache", "GPUCache", "Crashpad", "Service Worker", "CacheStorage",
+            "Temp", "tmp", ".gradle", ".m2", ".cargo", "target", ".nuget"
+        };
+        public List<string> ExcludeDirNames = new List<string>(AddedExclusions) {
+            "Windows", "$Recycle.Bin", "System Volume Information", "WinSxS", "node_modules",
+            ".git", ".hg", ".svn", "__pycache__", ".venv", "venv", ".conda", ".cache", ".npm",
+            ".pnpm-store", "obj", "bin", "AppData", "ProgramData"
+        };
+
+        internal void UpgradeFromV2()
+        {
+            if (MaxIndexedFiles == 500000) MaxIndexedFiles = 2000000;
+            if (ExcludeDirNames != null) ExcludeDirNames.AddRange(AddedExclusions);
+        }
+
+        private static List<string> Clean(List<string> values, int limit)
+        {
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var result = new List<string>();
+            if (values != null) foreach (string value in values)
+            {
+                if (!string.IsNullOrWhiteSpace(value) && seen.Add(value.Trim())) result.Add(value.Trim());
+                if (result.Count == limit) break;
+            }
+            return result;
+        }
+
+        public bool IsExcludedDirectory(string name)
+        {
+            return ExcludeDirNames.Exists(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        public void Normalize()
+        {
+            DoubleCtrlIntervalMs = Math.Max(150, Math.Min(800, DoubleCtrlIntervalMs));
+            MaxResults = Math.Max(10, Math.Min(100, MaxResults));
+            if (MaxIndexedFiles != 0) MaxIndexedFiles = Math.Max(50000, Math.Min(5000000, MaxIndexedFiles));
+            CustomRoots = Clean(CustomRoots, int.MaxValue);
+            ExcludeDirNames = Clean(ExcludeDirNames ?? new SearchSettings().ExcludeDirNames, int.MaxValue);
+            RecentOpened = Clean(RecentOpened, 64);
         }
     }
 
@@ -158,6 +214,7 @@ namespace Lite2alls.Core
         public const string ToggleLauncher = "ToggleLauncher", LaunchApp = "LaunchApp";
         public const string Shortcut = "Shortcut", OpenSettings = "OpenSettings";
         public const string QuickPeekSelected = "QuickPeekSelected";
+        public const string ToggleQuickSearch = "ToggleQuickSearch";
     }
 
     public sealed class GestureRule

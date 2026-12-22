@@ -1,5 +1,5 @@
 const host = window.chrome?.webview;
-const reads = new Set(['getState','refreshBackdrop','getStartupStatus','testGestureStroke','logClientError','beginResize','toggleMaximize','setRecordingHotkey']);
+const reads = new Set(['getState','getSearchIndexStatus','refreshBackdrop','getStartupStatus','testGestureStroke','logClientError','beginResize','toggleMaximize','setRecordingHotkey']);
 const pending = new Map();
 export const events = new EventTarget();
 export let preview = true;

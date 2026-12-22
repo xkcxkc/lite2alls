@@ -1,7 +1,7 @@
 import { rpc, preview } from './bridge.js';
 import { icon, esc, badge } from './icons.js';
 
-const actions = {ToggleLauncher:'唤起启动台',QuickPeekSelected:'快览选中文件',LaunchApp:'启动软件',Shortcut:'快捷键',OpenSettings:'打开设置'};
+const actions = {ToggleLauncher:'唤起启动台',ToggleQuickSearch:'全局快速搜索',QuickPeekSelected:'快览选中文件',LaunchApp:'启动软件',Shortcut:'快捷键',OpenSettings:'打开设置'};
 let uid=0;
 function trace(data,w=44,h=44,live=false) {
   if(!data?.length) return '';

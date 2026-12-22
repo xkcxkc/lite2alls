@@ -74,7 +74,7 @@ namespace Lite2alls.App
 
         internal object State()
         {
-            StartupStatus st = LoginStartupManager.GetStatus();
+            StartupStatus st = host.Screenshot ? new StartupStatus() : LoginStartupManager.GetStatus();
             return new
             {
                 settings = SettingsPayload(),
@@ -331,7 +331,7 @@ namespace Lite2alls.App
                 case "setRecordingHotkey": host.Recording(Flag(p, "active")); break;
                 case "saveSettings": return Save(p);
                 case "getStartupStatus":
-                    StartupStatus st = LoginStartupManager.GetStatus();
+                    StartupStatus st = host.Screenshot ? new StartupStatus() : LoginStartupManager.GetStatus();
                     return new { registered = st.Registered, disabled = st.DisabledByWindows, enabled = st.Enabled, command = "" };
                 case "setStartupEnabled":
                     if (host.Screenshot) throw new InvalidOperationException("截图模式禁止修改自启");

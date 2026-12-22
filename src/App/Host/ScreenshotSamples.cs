@@ -29,6 +29,13 @@ namespace Lite2alls.App
             File.WriteAllText(Path.Combine(root, "Sample.cs"), Code, Utf8);
             WriteReport(Path.Combine(root, "report.docx"), png);
 
+            // 仅用本地样例构造可搜索的中英文文件名。
+            string album = Directory.CreateDirectory(Path.Combine(root, "暮色湖畔")).FullName;
+            File.Copy(Path.Combine(gallery, "02_sunset.png"), Path.Combine(album, "暮色湖畔 · 日落.png"));
+            File.Copy(Path.Combine(root, "report.docx"), Path.Combine(album, "暮色勘景报告.docx"));
+            File.Copy(Path.Combine(root, "README.md"), Path.Combine(album, "暮色湖畔 · 影像手记.md"));
+            File.Copy(Path.Combine(root, "demo.html"), Path.Combine(album, "暮色湖畔 · 季度回顾.html"));
+
             string folder = Path.Combine(root, "SampleFolder");
             foreach (string name in new[] { "01 原始素材", "02 调色方案", "03 导出图集" })
                 Directory.CreateDirectory(Path.Combine(folder, name));

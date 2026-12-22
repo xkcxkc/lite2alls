@@ -15,8 +15,13 @@ namespace Lite2alls.App
         internal AppState State { get; private set; }
         internal LauncherHostForm Launcher { get; private set; }
         internal PeekHostForm Peek { get; private set; }
+        internal SearchHostForm Search { get; private set; }
+        internal IFileIndexProvider SearchIndex { get; private set; }
+        private CompactFileIndex sampleIndex;
+        internal CompactFileIndex SearchSnapshot { get { return Preview ? sampleIndex : SearchIndex.Snapshot; } }
         private MouseHookService mouseHook;
         private TrayController tray;
+        private FileDialogWatcher dialogs;
         private bool closing;
 
         internal Lite2allsController(AppPaths paths, AppState previewState)
@@ -30,7 +35,13 @@ namespace Lite2alls.App
             State = previewState ?? Store.Load();
             State.Normalize();
             Launcher = new LauncherHostForm(this);
+            Search = new SearchHostForm(this);
             Peek = new PeekHostForm(this);
+            if (!Preview)
+            {
+                SearchIndex = new DirectoryIndexProvider(paths, Report, Peek.NotifyMouseActivity);
+                SearchIndex.StatusChanged += Search.IndexChanged;
+            }
         }
 
         internal void Start(string[] args)
@@ -40,9 +51,19 @@ namespace Lite2alls.App
                 mouseHook = new MouseHookService(this);
                 tray = new TrayController(this, mouseHook);
                 mouseHook.Start();
+                SearchIndex.Start(State.Search);
                 Launcher.CheckProcesses();
+                dialogs = new FileDialogWatcher(this);
+                dialogs.Reload();
+                if (State.Search.Enabled) Launcher.BeginInvoke(new Action(WarmSearch));
             }
             DispatchCommand(args);
+        }
+
+        private async void WarmSearch()
+        {
+            await System.Threading.Tasks.Task.Delay(350);
+            if (!closing && State.Search.Enabled) Search.Warm();
         }
 
         internal void DispatchCommand(string[] args)
@@ -54,6 +75,8 @@ namespace Lite2alls.App
                 case "--background": Launcher.StartBackground(); break;
                 case "--toggle": ToggleLauncher(); break;
                 case "--settings": ShowLauncherView("settings"); break;
+                case "--search": OpenQuickSearch(); break;
+                case "--search-settings": ShowLauncherView("settings", "quicksearch"); break;
                 case "--peek-settings": ShowLauncherView("settings", "quickpeek"); break;
                 case "--preview":
                     if (args.Length >= 2) Peek.OpenFile(args[1]);
@@ -73,6 +96,63 @@ namespace Lite2alls.App
         {
             if (closing) return;
             Launcher.ShowView(view, anchor);
+        }
+
+        internal void SetSampleIndex(CompactFileIndex index)
+        {
+            if (!Preview) throw new InvalidOperationException();
+            sampleIndex = index;
+        }
+
+        internal SearchIndexStatus GetSearchIndexStatus()
+        {
+            if (!Preview) return SearchIndex.Status;
+            return new SearchIndexStatus {
+                Enabled = true, HasSnapshot = sampleIndex != null, ProviderName = "DirectoryScanner",
+                FileCount = sampleIndex == null ? 0 : sampleIndex.FileCount,
+                FolderCount = sampleIndex == null ? 0 : sampleIndex.FolderCount,
+                EstimatedMemoryBytes = sampleIndex == null ? 0 : sampleIndex.EstimatedMemoryBytes
+            };
+        }
+
+        internal void RebuildSearchIndex()
+        {
+            if (!closing && !Preview && State.Search.Enabled) SearchIndex.TriggerRebuild();
+        }
+
+        internal void NotifySearchMouseActivity()
+        {
+            if (SearchIndex != null) SearchIndex.NotifyMouseActivity();
+        }
+
+        internal void ToggleSearchEnabled()
+        {
+            AppState next = Launcher.Json.Deserialize<AppState>(Launcher.Json.Serialize(State));
+            next.Search.Enabled = !next.Search.Enabled;
+            Commit(next);
+        }
+
+        internal void OpenQuickSearch()
+        {
+            if (closing) return;
+            if (!State.Search.Enabled) { ShowLauncherView("settings", "quicksearch"); return; }
+            Search.Present();
+        }
+
+        internal void ToggleQuickSearch()
+        {
+            if (closing || !State.Search.Enabled) return;
+            if (Search.Compact) Search.Expand();
+            else if (Search.Visible && Search.IsForeground()) Search.Dismiss();
+            else OpenQuickSearch();
+        }
+
+        internal void RecordSearchOpened(string path)
+        {
+            if (Preview || string.IsNullOrWhiteSpace(path)) return;
+            SearchIndex.RecordOpened(path);
+            try { Store.Save(State); } catch (Exception ex) { Report(ex.Message); }
+            Launcher.Post(new { type = "stateChanged" });
         }
 
         internal void OpenQuickPeekRecent()
@@ -103,6 +183,7 @@ namespace Lite2alls.App
         {
             if (mouseHook != null) mouseHook.Recover();
             Peek.RecoverHook();
+            if (dialogs != null) dialogs.Refresh();
         }
 
         internal void Commit(AppState next)
@@ -114,9 +195,14 @@ namespace Lite2alls.App
             string newGesture = Launcher.Json.Serialize(next.Gesture);
             string oldPeek = Launcher.Json.Serialize(State.Peek);
             string newPeek = Launcher.Json.Serialize(next.Peek);
+            bool searchChanged = Launcher.Json.Serialize(State.Search) != Launcher.Json.Serialize(next.Search);
             string oldGlassJson = Launcher.Json.Serialize(oldGlass);
             string newGlassJson = Launcher.Json.Serialize(next.Glass);
             State = next;
+            if (SearchIndex != null) SearchIndex.Reload(next.Search);
+            if (searchChanged) Peek.ReloadSearch();
+            if (searchChanged || oldGlassJson != newGlassJson) Search.SyncSettings();
+            if (searchChanged && dialogs != null) dialogs.Reload();
             if (mouseHook != null && oldGesture != newGesture) mouseHook.RefreshSettings();
             if (oldPeek != newPeek || oldGlassJson != newGlassJson) Peek.SyncFromController();
             Launcher.OnStateCommitted(oldGlass, next.Glass);
@@ -154,9 +240,16 @@ namespace Lite2alls.App
         public void Dispose()
         {
             closing = true;
+            if (dialogs != null) dialogs.Dispose();
             if (tray != null) tray.Dispose();
             if (mouseHook != null) mouseHook.Dispose();
+            if (SearchIndex != null)
+            {
+                SearchIndex.StatusChanged -= Search.IndexChanged;
+                SearchIndex.Dispose();
+            }
             if (Peek != null && !Peek.IsDisposed) Peek.Dispose();
+            if (Search != null && !Search.IsDisposed) Search.Dispose();
             if (Launcher != null && !Launcher.IsDisposed) Launcher.Dispose();
         }
     }

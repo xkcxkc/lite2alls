@@ -7,6 +7,7 @@ namespace Lite2alls.Core
     {
         public string Root { get; private set; }
         public string ConfigPath { get; private set; }
+        public string SearchIndexPath { get; private set; }
         public string IconsDir { get; private set; }
         public string LogsDir { get; private set; }
         public string LogPath { get; private set; }
@@ -19,6 +20,7 @@ namespace Lite2alls.Core
         {
             Root = Path.GetFullPath(root);
             ConfigPath = Path.Combine(Root, "config.json");
+            SearchIndexPath = Path.Combine(Root, "search.idx");
             IconsDir = Path.Combine(Root, "icons");
             LogsDir = Path.Combine(Root, "logs");
             LogPath = Path.Combine(LogsDir, "lite2alls.log");

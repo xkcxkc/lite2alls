@@ -107,7 +107,7 @@ namespace Lite2alls.Core
                         catch (IOException) { Warn("配置恢复写入失败"); }
                         catch (UnauthorizedAccessException) { Warn("配置恢复写入被拒绝"); }
                     }
-                    else if (loadedVersion < 2)
+                    else if (loadedVersion < AppState.CurrentSchemaVersion)
                     {
                         try { Publish(paths.ConfigPath, Utf8.GetBytes(Pretty(json.Serialize(state))), null); }
                         catch (IOException) { Warn("配置版本迁移写入失败"); }

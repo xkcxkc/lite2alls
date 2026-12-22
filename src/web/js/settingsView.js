@@ -57,6 +57,7 @@ const sections=[
   ['material','layers','外观与玻璃材质'],
   ['engine','gesture','手势引擎'],
   ['quickpeek','search','文件快览'],
+  ['quicksearch','search','全局快速搜索'],
   ['migration','import','数据导入与迁移'],
   ['system','system','系统与稳定性']
 ];
@@ -67,7 +68,7 @@ const section=(index,body)=>`<section id="${sections[index][0]}"><h2>${sections[
 
 export function settingsView(ctx) {
   const {rail,toolbar,content,$,state,signal}=ctx;
-  const {Gesture:g,Glass:glass,Peek:peek}=state;
+  const {Gesture:g,Glass:glass,Peek:peek,Search:search}=state;
   toolbar.innerHTML='<h1>偏好设置</h1><span class="subtitle">Lite2alls</span><span class="spacer"></span><small>'+(preview?'本地预览':'更改自动保存')+'</small>';
   rail.innerHTML=`<div class="eyebrow">统一设置</div><div class="settings-nav">${sections.map(([id,key,title])=>
     `<button data-anchor="${id}">${icon(key,18)}${title}</button>`).join('')}</div>`;
@@ -76,6 +77,9 @@ export function settingsView(ctx) {
     const value=inverse?1-current:current;
     return row(name,`<div class="range"><input type="range" aria-label="${name}" data-key="${key}" data-group="${group}" min="${min}" max="${max}" step="${step}" value="${value}" data-inverse="${inverse}" data-unit="${suffix}"><output></output></div>`);
   }
+  const caps=[1000000,2000000,5000000,0];
+  if(!caps.includes(search.MaxIndexedFiles)) caps.unshift(search.MaxIndexedFiles);
+  const capOptions=caps.map(n=>`<option value="${n}" ${search.MaxIndexedFiles===n?'selected':''}>${n?n/10000+' 万':'不限'}</option>`).join('');
   const colors=['#F59E42','#FF6961','#A875EE','#4288FA','#18AC98'];
   if(/^#[a-f\d]{6}$/i.test(g.TrailColor)&&!colors.includes(g.TrailColor)) colors.push(g.TrailColor);
   content.innerHTML=`<div class="settings scroll">
@@ -106,7 +110,7 @@ export function settingsView(ctx) {
         <div class="chips"></div></div>
     `)}
     ${section(2,`
-      ${row('启用文件快览 (QuickPeek)',toggle('Peek','Enabled',peek.Enabled,'启用文件快览'),'禁用时自动卸载键盘钩子，零开销')}
+      ${row('启用文件快览 (QuickPeek)',toggle('Peek','Enabled',peek.Enabled,'启用文件快览'),'快览和快速搜索都关闭时自动卸载键盘钩子')}
       ${row('快捷键预设','<div class="segment presets"><button data-hotkey="Space">纯空格 Space</button><button data-hotkey="Ctrl+Space">Ctrl+Space</button><button data-hotkey="Alt+Space">Alt+Space</button></div>')}
       ${row('自定义快览快捷键','<input id="peek-hotkey" class="record-input" readonly aria-label="录制自定义快览快捷键" title="点击录制，Esc 取消">','在资源管理器或桌面选中文件后按下即可预览')}
       ${row('Word 默认模式','<div class="segment"><button data-word-mode="fast">极速玻璃阅读</button><button data-word-mode="office">Office 原样预览</button></div>')}
@@ -118,6 +122,26 @@ export function settingsView(ctx) {
       ${row('快捷测试',button('open-recent-peek','打开最近文件快览','search'))}
     `)}
     ${section(3,`
+      ${row('启用全局快速搜索',toggle('Search','Enabled',search.Enabled,'启用全局快速搜索'),'连续轻按两次 Ctrl 呼出或隐藏搜索框')}
+      ${range('双击 Ctrl 间隔','Search','DoubleCtrlIntervalMs',150,800,10,' ms')}
+      ${row('资源管理器直接键入搜索',toggle('Search','ExplorerTypeToSearch',search.ExplorerTypeToSearch,'资源管理器直接键入搜索'))}
+      ${row('上传/保存窗口底部自动悬挂搜索栏',toggle('Search','FileDialogDock',search.FileDialogDock,'上传/保存窗口底部自动悬挂搜索栏'))}
+      ${row('快速切换目录（Quick Switch）',toggle('Search','QuickSwitch',search.QuickSwitch,'快速切换目录'),'从文件对话框切到资源管理器，15 秒内返回即可跳转')}
+      <div class="search-pairs">
+      ${row('包含启动台应用',toggle('Search','IncludeApps',search.IncludeApps,'包含启动台应用'))}
+      ${row('显示文件夹结果',toggle('Search','IncludeFolders',search.IncludeFolders,'显示文件夹结果'))}
+      ${row('索引隐藏项目',toggle('Search','ShowHidden',search.ShowHidden,'索引隐藏项目'))}
+      ${row('失焦自动关闭',toggle('Search','CloseOnBlur',search.CloseOnBlur,'失焦自动关闭'))}
+      </div>
+      ${row('索引上限','<select id="search-limit" aria-label="索引上限">'+capOptions+'</select>')}
+      ${row('本地索引','<div class="inline">'+button('reindex','立即重建索引','refresh')+button('open-search','打开搜索框','search')+'</div>','<span id="index-status">正在读取…</span>')}
+      ${row('搜索目录','<div class="inline">'+button('add-root','添加目录','plus')+button('auto-roots','恢复默认目录')+'</div>','留空时使用个人文件夹、开始菜单和非系统固定盘')}
+      <div id="search-roots"></div>
+      <div class="exclude"><div class="inline"><label for="excluded-dirs">排除目录名（逗号或换行分隔）</label>
+        <span class="spacer"></span>${button('save-excludes','保存排除列表','check')}</div>
+        <textarea id="excluded-dirs" rows="3">${esc(search.ExcludeDirNames.join(', '))}</textarea></div>
+    `)}
+    ${section(4,`
       ${row('GeekDesk 安全导入',button('scan','只读预览','import'),'默认来源 '+geekPath)}
       ${row('从 GeekDesk 备份恢复',button('bak','选择 .bak 备份'))}
       ${row('导入 RightInk 手势配置',button('ink','选择 JSON / ZIP'))}
@@ -125,7 +149,7 @@ export function settingsView(ctx) {
       ${row('一键迁移旧版 RightPeek',button('imp-rp','只读导入','import'),'导入快捷键与预览行为设置')}
       ${row('本地目录','<div class="inline">'+button('data','数据目录','folder')+button('logs','日志目录','folder')+'</div>')}
     `)}
-    ${section(4,`
+    ${section(5,`
       ${row('开机自启','<input id="startup" type="checkbox" role="switch" aria-label="开机自启" disabled>','<span id="startup-status">正在查询注册表…</span>')}
       <div id="conflicts"></div>
       ${row('迁移公共启动项',button('migrate','备份并迁移'),'仅移动 MouseInc.exe.lnk，保留原程序')}
@@ -187,6 +211,7 @@ export function settingsView(ctx) {
     rpc('setRecordingHotkey',{active:true}).catch(()=>stopRec(false));
   };
   hotkeyInput.onblur=()=>stopRec();
+  signal.addEventListener('abort',()=>stopRec(),{once:true});
   hotkeyInput.onkeydown=e=>{
     e.stopPropagation();
     if(e.key==='Tab' && !e.ctrlKey && !e.altKey && !e.metaKey) return;
@@ -239,6 +264,7 @@ export function settingsView(ctx) {
     chips();
   };
   $('#open-recent-peek').onclick=()=>preview?ctx.toast('预览模式不弹出独立快览'):rpc('openQuickPeekRecent').catch(e=>ctx.toast(e.message));
+  bindSearchSettings(ctx,signal);
   $('#scan').onclick=()=>ctx.geek();
   $('#bak').onclick=async()=>{ const path=await rpc('pickFile',{kind:'bak'});if(path) await ctx.geek(path); };
   $('#ink').onclick=()=>rightInk(ctx);
@@ -251,7 +277,7 @@ export function settingsView(ctx) {
   $('#data').onclick=()=>folder(rpc('openDataFolder'));
   $('#logs').onclick=()=>folder(rpc('openLogFolder'));
   $('#refresh').onclick=()=>rpc('refreshBackdrop');
-  $('#quit').onclick=()=>ctx.confirm('退出 Lite2alls？','退出后将同时停止启动台、鼠标手势与文件快览。',async()=>{
+  $('#quit').onclick=()=>ctx.confirm('退出 Lite2alls？','退出后将停止启动台、手势、快览与搜索。',async()=>{
     if(preview) return ctx.toast('预览模式不退出宿主');
     if(!await ctx.flush()) return false;
     rpc('quitApp').catch(()=>{});
@@ -288,4 +314,55 @@ export function settingsView(ctx) {
     ctx.toast(backup?'备份已保存到 '+backup:'未执行迁移（已取消或未找到公共快捷方式）');
     display(await rpc('getStartupStatus'));
   };
+}
+
+function bindSearchSettings(ctx,signal) {
+  const {$}=ctx, roots=$('#search-roots'), status=$('#index-status');
+  const open=$('#open-search'), rebuild=$('#reindex');
+  $('#search-limit').onchange=e=>ctx.patch('Search',{MaxIndexedFiles:Number(e.target.value)},true);
+  function renderRoots() {
+    roots.replaceChildren();
+    ctx.state.Search.CustomRoots.forEach((path,i)=>{
+      const line=document.createElement('div');
+      line.className='inline';
+      line.innerHTML='<span class="filepath">'+esc(path)+'</span><button>移除</button>';
+      line.lastChild.onclick=()=>saveRoots(ctx.state.Search.CustomRoots.filter((_,j)=>i!==j));
+      roots.append(line);
+    });
+  }
+  function saveRoots(CustomRoots){
+    ctx.patch('Search',{CustomRoots},true);
+    renderRoots();
+  }
+  renderRoots();
+  $('#auto-roots').onclick=()=>saveRoots([]);
+  $('#add-root').onclick=async()=>{
+    const path=await rpc('pickFolder');
+    if(!path || signal.aborted) return;
+    const list=ctx.state.Search.CustomRoots;
+    if(!list.some(p=>p.toLowerCase()===path.toLowerCase())) saveRoots([...list,path]);
+  };
+  $('#save-excludes').onclick=async()=>{
+    const list=$('#excluded-dirs').value.split(/[,，;；\r\n]+/).map(n=>n.trim()).filter(Boolean);
+    ctx.patch('Search',{ExcludeDirNames:list},true);
+    if(await ctx.flush()) ctx.toast('已保存排除列表');
+  };
+  let timer;
+  async function refresh(){
+    clearTimeout(timer);
+    if(signal.aborted) return;
+    try {
+      const s=await rpc('getSearchIndexStatus');
+      if(signal.aborted) return;
+      const phase=s.Scanning?'索引中':s.Truncated?'已达上限':'已索引';
+      status.textContent=!s.Enabled?'已暂停':s.Error||phase+' '+s.FileCount.toLocaleString()+' 个文件 · '+s.FolderCount.toLocaleString()+' 个目录';
+      rebuild.disabled=!s.Enabled||s.Scanning||preview;
+      open.disabled=!s.Enabled||preview;
+    } catch(e){ status.textContent=e.message; }
+    if(!signal.aborted && !preview) timer=setTimeout(refresh,1600);
+  }
+  signal.addEventListener('abort',()=>clearTimeout(timer),{once:true});
+  rebuild.onclick=async()=>{ if(await ctx.flush()){await rpc('rebuildSearchIndex');refresh();} };
+  open.onclick=async()=>{ if(await ctx.flush()) await rpc('openQuickSearch'); };
+  refresh();
 }

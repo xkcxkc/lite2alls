@@ -317,6 +317,9 @@ namespace Lite2alls.App
         {
             int id = unchecked((int)message.ToInt64());
             eventCount++;
+            if (!disposed && code >= 0 && (id == 0x201 || id == 0x204 || id == 0x207 ||
+                id == 0x20B || id == 0x20A || id == 0x20E) && (Marshal.ReadInt32(data, 12) & 3) == 0)
+                app.NotifySearchMouseActivity();
             if (!disposed && code >= 0 && (id == WM_RBUTTONDOWN || id == WM_RBUTTONUP ||
                 (id == WM_MOUSEMOVE && current != null)) && (Marshal.ReadInt32(data, 12) & 3) == 0)
             {
@@ -524,6 +527,7 @@ namespace Lite2alls.App
             switch (rule.ActionType)
             {
                 case GestureActionType.ToggleLauncher: app.ToggleLauncher(); break;
+                case GestureActionType.ToggleQuickSearch: app.ToggleQuickSearch(); break;
                 case GestureActionType.OpenSettings: app.ShowLauncherView("gestures"); break;
                 case GestureActionType.QuickPeekSelected: app.TriggerQuickPeekFromForeground(stroke.Window); break;
                 case GestureActionType.LaunchApp:
