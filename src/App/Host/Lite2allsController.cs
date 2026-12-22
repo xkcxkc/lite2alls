@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Lite2alls.Core;
 
@@ -212,6 +213,25 @@ namespace Lite2alls.App
         {
             if (Preview) return new LaunchResult { ErrorMessage = "预览模式禁止启动" };
             LaunchResult result = AppLauncher.Launch(app);
+            FinishLaunch(app, result, null);
+            return result;
+        }
+
+        internal async Task<LaunchResult> LaunchAsync(AppEntry app, LauncherHostForm owner)
+        {
+            if (Preview) return new LaunchResult { ErrorMessage = "预览模式禁止启动" };
+            IntPtr ownerHwnd = owner != null && owner.Visible && owner.IsHandleCreated ? owner.Handle : IntPtr.Zero;
+            LaunchResult result = await AppLauncher.LaunchAsync(
+                app,
+                ownerHwnd,
+                owner != null ? (Action)owner.BeginShellLaunch : null,
+                owner != null ? (Action)owner.EndShellLaunch : null);
+            FinishLaunch(app, result, owner);
+            return result;
+        }
+
+        private void FinishLaunch(AppEntry app, LaunchResult result, LauncherHostForm owner)
+        {
             if (result.Ok)
             {
                 if (app.LaunchCount < int.MaxValue) app.LaunchCount++;
@@ -220,7 +240,12 @@ namespace Lite2alls.App
                 if (State.Launcher.HideAfterLaunch) Launcher.HideLauncher();
                 Launcher.Post(new { type = "stateChanged" });
             }
-            return result;
+            else
+            {
+                Report("启动失败 [" + app.Name + "] target=" + app.TargetPath +
+                    " lnk=" + app.LnkPath + " admin=" + app.RunAsAdmin + " err=" + result.ErrorMessage);
+                if (owner != null && owner.Visible && !closing) owner.Activate();
+            }
         }
 
         internal void Report(string message)

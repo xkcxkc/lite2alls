@@ -59,17 +59,26 @@ namespace Lite2alls.App
                     string[] paths = e.AdditionalObjects.OfType<CoreWebView2File>().Select(f => f.Path).ToArray();
                     if (paths.Length != 0) p["paths"] = paths;
                 }
-                host.BeginInvoke((Action)delegate
+                host.BeginInvoke((Action)(async delegate
                 {
                     try
                     {
                         if (host.PageVersion != version || host.Browser != browser) return;
-                        object data = Dispatch(method, p);
+                        object data;
+                        if (method == "launchApp")
+                        {
+                            if (host.Preview) throw new InvalidOperationException("截图模式只允许读取预览数据");
+                            data = await host.Controller.LaunchAsync(Find(host.State, Required(p, "appId")), host);
+                        }
+                        else
+                        {
+                            data = Dispatch(method, p);
+                        }
                         if (host.PageVersion == version)
                             host.Post(new { id, ok = true, data, error = (string)null });
                     }
                     catch (Exception ex) { if (host.PageVersion == version) Fail(id, ex); }
-                });
+                }));
             }
             catch (Exception ex) { Fail(id, ex); }
         }

@@ -214,7 +214,7 @@ namespace Lite2alls.App
             {
                 if (app != null)
                 {
-                    LaunchResult result = App.Launch(app);
+                    LaunchResult result = await App.LaunchAsync(app, null);
                     if (!result.Ok) throw new InvalidOperationException(result.ErrorMessage);
                 }
                 else System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });

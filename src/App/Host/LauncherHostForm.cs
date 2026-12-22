@@ -34,6 +34,7 @@ namespace Lite2alls.App
         private bool dragging, resizing, maximized, positioned, closing, loaded, registered, zoomNormalized;
         private Rectangle restoreBounds;
         private int suppressBlur;
+        private int shellLaunchDepth;
         private bool pageHoldsBlur, navigationFailed;
         private string currentView = "launcher";
         private string currentAnchor;
@@ -298,6 +299,20 @@ namespace Lite2alls.App
             suppressBlur++;
             try { return action(); }
             finally { suppressBlur--; }
+        }
+
+        internal void BeginShellLaunch()
+        {
+            suppressBlur++;
+            if (++shellLaunchDepth == 1 && Visible && IsHandleCreated)
+                W.SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, 0x0013);
+        }
+
+        internal void EndShellLaunch()
+        {
+            if (shellLaunchDepth > 0 && --shellLaunchDepth == 0 && !closing && Visible && IsHandleCreated)
+                W.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0013);
+            if (suppressBlur > 0) suppressBlur--;
         }
 
         internal void HoldBlur(bool hold) { pageHoldsBlur = hold; }

@@ -543,8 +543,7 @@ namespace Lite2alls.App
                     {
                         AppEntry item = category.Items.Find(entry => entry.Id == id);
                         if (item == null) continue;
-                        LaunchResult result = app.Launch(item);
-                        if (!result.Ok) app.Report("手势启动失败：" + result.ErrorMessage);
+                        LaunchFromGesture(item);
                         return;
                     }
                     app.Report("手势绑定的应用已不存在：" + rule.Name);
@@ -578,6 +577,16 @@ namespace Lite2alls.App
                     }
                     break;
             }
+        }
+
+        private async void LaunchFromGesture(AppEntry item)
+        {
+            try
+            {
+                LaunchResult result = await app.LaunchAsync(item, null);
+                if (!result.Ok) app.Report("手势启动失败：" + result.ErrorMessage);
+            }
+            catch (Exception ex) { app.Report("手势启动异常：" + ex.Message); }
         }
 
         public void Dispose()

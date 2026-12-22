@@ -178,6 +178,29 @@ namespace Lite2alls.App
                     "Coexistence initial drag/drop state");
             }
 
+            byte[] lnkClsid = { 0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
+            byte[] lnkRunAs = new byte[76];
+            byte[] lnkNormal = new byte[76];
+            lnkRunAs[0] = lnkNormal[0] = 0x4C;
+            Array.Copy(lnkClsid, 0, lnkRunAs, 4, lnkClsid.Length);
+            Array.Copy(lnkClsid, 0, lnkNormal, 4, lnkClsid.Length);
+            Array.Copy(BitConverter.GetBytes(0x00002000u), 0, lnkRunAs, 20, 4);
+            string lnkRunAsFile = Path.Combine(dropDir, "elevated.lnk");
+            string lnkNormalFile = Path.Combine(dropDir, "normal.lnk");
+            File.WriteAllBytes(lnkRunAsFile, lnkRunAs);
+            File.WriteAllBytes(lnkNormalFile, lnkNormal);
+            Check(AppLauncher.HasLnkRunAsUser(lnkRunAsFile) &&
+                !AppLauncher.HasLnkRunAsUser(lnkNormalFile) &&
+                !AppLauncher.HasLnkRunAsUser(dropTxt), "AppLauncher HasLnkRunAsUser");
+            LaunchResult missingLaunch = AppLauncher.Launch(new AppEntry { TargetPath = Path.Combine(dropDir, "no-such-app.exe") });
+            Check(!missingLaunch.Ok && !string.IsNullOrEmpty(missingLaunch.ErrorMessage), "AppLauncher rejects missing rooted target");
+            LaunchResult cmdLaunch = AppLauncher.Launch(new AppEntry
+            {
+                TargetPath = Path.Combine(Environment.SystemDirectory, "cmd.exe"),
+                Arguments = "/c exit 0"
+            });
+            Check(cmdLaunch.Ok, "AppLauncher direct CreateProcess launch");
+
             string version = CoreWebView2Environment.GetAvailableBrowserVersionString();
             Check(!string.IsNullOrEmpty(version), "WebView2 Runtime " + version);
         }
