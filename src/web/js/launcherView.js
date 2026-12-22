@@ -251,7 +251,7 @@ export function launcherView(ctx) {
       grid.append(tile);
     }
     if(!rows.length) grid.innerHTML=`<div class="empty">${icon(q?'search':'grid',32)}<h2>${q?'没有匹配的应用':'在这里收纳常用应用'}</h2>
-      <span>${q?'试试应用名称、路径或拼音首字母':'拖入程序、快捷方式或文件夹，或点击上方的「添加」'}</span></div>`;
+      <span>${q?'试试应用名称、路径或拼音首字母':'拖入程序、文件、快捷方式或文件夹，或点击上方的「添加」'}</span></div>`;
     else if(q) select(0);
   }
   query.oninput=render;

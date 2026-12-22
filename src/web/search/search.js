@@ -8,7 +8,11 @@ const channel=window.chrome?.webview, pending=new Map();
 let id=0, generation=0, version, selected=-1, filter='all', rows=[], visible=false, preview=false;
 let debounce, notification, statusRefresh, scanning=false, composing=false;
 let compact=false, explorerMode=false, lastScheduledText='', switchTimer, highlightTimer, lastHighlightedKey='';
-let itemNodes=[];
+let itemNodes=[], dragState=null, suppressClickUntil=0;
+function clearDrag(){
+  if(dragState?.row) dragState.row.classList.remove('dragging');
+  dragState=null;
+}
 const dockOpen=$('#dock-open'), folders=$('#folders'), switched=$('#switched');
 let lastText, lastFilter, lostSelection=false, hasSnapshot=false;
 const glass=new GlassEngine($('#glass'),()=>{});
@@ -91,6 +95,7 @@ async function action(method,i=selected){
   }catch(e){toast(e);}
 }
 function render(result){
+  clearDrag();
   const same=lastText===input.value && lastFilter===filter;
   const prior=same && rows[selected];
   if(!same) lostSelection=false;
@@ -131,6 +136,7 @@ function render(result){
     if(src){
       const image=new Image();
       image.alt='';
+      image.draggable=false;
       image.onerror=fallback;
       image.src=src;
       glyph.append(image);
@@ -143,8 +149,17 @@ function render(result){
     peek.onclick=e=>{e.stopPropagation();action('preview',i);};
     row.append(glyph,label(hit,isLocal),element('span','kind',type),peek);
     row.onpointerenter=()=>{if(explorerMode) select(i);};
-    row.onpointerdown=e=>e.preventDefault();
-    row.onclick=()=>action('open',i);
+    row.onpointerdown=e=>{
+      if(e.button!==0) return;
+      e.preventDefault();
+      if(preview||compact||e.target.closest('.peek')) return;
+      dragState={index:i,pointerId:e.pointerId,x:e.clientX,y:e.clientY,started:false,row};
+      try{row.setPointerCapture(e.pointerId);}catch{}
+    };
+    row.onclick=()=>{
+      if(performance.now()<suppressClickUntil) return;
+      action('open',i);
+    };
     list.append(row);
     itemNodes.push(row);
   });
@@ -301,7 +316,9 @@ channel?.addEventListener('message',({data:m})=>{
       statusRefresh=setTimeout(()=>schedule(0),100);
     }
   }
+  if(m.type==='dragEnded') clearDrag();
   if(m.type==='hidden'){
+    clearDrag();
     visible=compact=explorerMode=composing=false;
     document.documentElement.removeAttribute('data-explorer');
     lastScheduledText='';
@@ -353,4 +370,25 @@ for(const bar of document.querySelectorAll('header,nav')){
   bar.onpointerup=bar.onpointercancel=bar.onlostpointercapture=stop;
 }
 window.addEventListener('blur',stop);
+window.addEventListener('pointermove',e=>{
+  if(!dragState||dragState.started||e.pointerId!==dragState.pointerId) return;
+  if((e.buttons&1)===0){clearDrag();return;}
+  const dx=e.clientX-dragState.x, dy=e.clientY-dragState.y;
+  if(dx*dx+dy*dy>=36){
+    const current=dragState;
+    current.started=true;
+    suppressClickUntil=performance.now()+450;
+    select(current.index);
+    current.row.classList.add('dragging');
+    try{current.row.releasePointerCapture(e.pointerId);}catch{}
+    call('startDrag',{row:current.index,version}).catch(err=>{clearDrag();toast(err);});
+  }
+});
+function endRowDrag(e){
+  if(!dragState||e.pointerId!==dragState.pointerId) return;
+  if(dragState.started) suppressClickUntil=performance.now()+300;
+  clearDrag();
+}
+window.addEventListener('pointerup',endRowDrag);
+window.addEventListener('pointercancel',endRowDrag);
 // 预热时页面不可见。宿主在导航完成且需要显示时发送 shown，避免重复初始化覆盖输入。

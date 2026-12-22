@@ -250,6 +250,9 @@ async function loadState(first=false) {
   else ctx.conflictUpdate?.();
 }
 events.addEventListener('stateChanged',()=>{ if(ctx.state && !preview) loadState(); });
+events.addEventListener('searchDropAdded',({detail})=>{
+  if (detail?.categoryName) toast('已添加 '+(detail.count||1)+' 项到「'+detail.categoryName+'」');
+});
 events.addEventListener('view',e=>{
   if (e.detail.anchor) ctx.anchor = e.detail.anchor;
   show(e.detail.view);

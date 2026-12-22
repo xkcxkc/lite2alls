@@ -205,23 +205,53 @@ namespace Lite2alls.App
             return ids.Select(id => index[id]).ToList();
         }
 
+        private string ExtractEntryIcon(string file)
+        {
+            if (string.IsNullOrEmpty(file)) return null;
+            try
+            {
+                byte[] png = extractor.ExtractBestIconPng(file);
+                return png == null ? null : icons.SavePng(png);
+            }
+            catch (Exception) { return null; }
+        }
+
+        internal AppEntry BuildEntryFromPath(string path)
+        {
+            return FromFile(path);
+        }
+
+        internal string AddPathDirect(string path)
+        {
+            Mutate("addAppFromPaths", new Map { { "paths", new[] { path } } });
+            CategoryItem cat = host.State.Launcher.Categories.FirstOrDefault(c => c.Id == host.State.Launcher.LastCategoryId);
+            return cat != null ? cat.Name : "常用";
+        }
+
         private AppEntry FromFile(string path)
         {
             string file = Path.GetFullPath(path);
             bool folder = Directory.Exists(file);
+            if (!folder && !File.Exists(file))
+                throw new ArgumentException("目标文件或文件夹不存在");
             string ext = Path.GetExtension(file).ToLowerInvariant();
-            if (!folder && (!File.Exists(file) || !new[] { ".exe", ".lnk", ".url" }.Contains(ext)))
-                throw new ArgumentException("请选择程序、快捷方式、网页快捷方式或文件夹");
-            var entry = new AppEntry { TargetPath = file, Name = folder ? new DirectoryInfo(file).Name : Path.GetFileNameWithoutExtension(file) };
+            bool stripExt = !folder && (ext == ".exe" || ext == ".lnk" || ext == ".url");
+            string name = folder ? new DirectoryInfo(file).Name : (stripExt ? Path.GetFileNameWithoutExtension(file) : Path.GetFileName(file));
+            if (string.IsNullOrWhiteSpace(name)) name = Path.GetFileName(file);
+            var entry = new AppEntry { TargetPath = file, Name = name };
             if (!folder && ext == ".lnk")
             {
                 entry.LnkPath = file;
-                ShortcutInfo link = extractor.ResolveShortcut(file);
-                entry.TargetPath = string.IsNullOrEmpty(link.TargetPath) ? file : link.TargetPath;
-                entry.Arguments = link.Arguments;
-                entry.WorkingDirectory = link.WorkingDirectory;
+                try
+                {
+                    ShortcutInfo link = extractor.ResolveShortcut(file);
+                    entry.TargetPath = string.IsNullOrEmpty(link.TargetPath) ? file : link.TargetPath;
+                    entry.Arguments = link.Arguments;
+                    entry.WorkingDirectory = link.WorkingDirectory;
+                }
+                catch (Exception) { }
             }
-            entry.IconHash = IconFor(file);
+            entry.IconHash = ExtractEntryIcon(file);
             return entry;
         }
 

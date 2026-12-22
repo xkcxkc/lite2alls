@@ -201,6 +201,24 @@ namespace Lite2alls.App
             ApplyWindowRegion();
         }
 
+        internal bool OwnsWindow(IntPtr hwnd)
+        {
+            return hwnd != IntPtr.Zero && IsHandleCreated && (hwnd == Handle || W.GetAncestor(hwnd, 3) == Handle);
+        }
+
+        internal bool CanAcceptSearchDrop
+        {
+            get { return !closing && Visible && !Preview && currentView == "launcher" && !pageHoldsBlur && suppressBlur == 0; }
+        }
+
+        internal bool AddDroppedPathFromSearch(string path)
+        {
+            string categoryName = bridge.AddPathDirect(path);
+            if (string.IsNullOrEmpty(categoryName)) return false;
+            Post(new { type = "searchDropAdded", count = 1, categoryName });
+            return true;
+        }
+
         internal void ShowView(string view, string anchor = null)
         {
             if (closing) return;
@@ -215,6 +233,7 @@ namespace Lite2alls.App
             Show();
             if (!Preview) W.BringToFront(Handle, TopMost);
             Activate();
+            if (!Preview && Controller.Search != null) Controller.Search.KeepAboveLauncher();
             if (loaded) { web.Focus(); PushView(); }
         }
 
@@ -234,6 +253,23 @@ namespace Lite2alls.App
             if (State.Glass.LowMemoryMode) idle.Start();
         }
 
+        protected override void OnActivated(EventArgs e)
+        {
+            base.OnActivated(e);
+            if (!closing && !Preview && Visible && Controller.Search != null)
+            {
+                Controller.Search.KeepAboveLauncher();
+                if (IsHandleCreated)
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (!closing && Visible && Controller.Search != null)
+                            Controller.Search.KeepAboveLauncher();
+                    }));
+                }
+            }
+        }
+
         protected override void OnDeactivate(EventArgs e)
         {
             base.OnDeactivate(e);
@@ -241,12 +277,20 @@ namespace Lite2alls.App
                 BeginInvoke(new Action(CheckBlur));
         }
 
-        private void CheckBlur()
+        internal void CheckBlur()
         {
             if (closing || !Visible || Preview || dragging || resizing || pageHoldsBlur || suppressBlur > 0) return;
+            if (Controller.Search != null && Controller.Search.IsDraggingFile) return;
             if (State == null || !State.Launcher.CloseOnBlur) return;
             IntPtr fg = W.GetForegroundWindow();
-            if (fg != Handle && W.GetAncestor(fg, 3) != Handle) HideLauncher();
+            if (OwnsWindow(fg)) return;
+            if (Controller.Search != null && Controller.Search.Visible && !Controller.Search.Compact &&
+                Controller.Search.DialogHandle == IntPtr.Zero && Controller.Search.OwnsWindow(fg))
+                return;
+            HideLauncher();
+            if (Controller.Search != null && Controller.Search.Visible && !Controller.Search.Compact &&
+                Controller.Search.DialogHandle == IntPtr.Zero)
+                Controller.Search.CheckBlur();
         }
 
         internal T WithDialog<T>(Func<T> action)

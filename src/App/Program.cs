@@ -156,6 +156,28 @@ namespace Lite2alls.App
                 Check(hud.Width > hud.Height && hud.GetPixel(0, 0).A == 0 && hud.GetPixel(hud.Width / 2, hud.Height / 2).A > 150,
                     "Liquid Glass HUD " + hud.Width + "x" + hud.Height);
 
+            string dropDir = Directory.CreateDirectory(Path.Combine(paths.Root, "drop-test")).FullName;
+            string dropTxt = Path.Combine(dropDir, "notes.txt");
+            string dropPng = Path.Combine(dropDir, "broken.png");
+            File.WriteAllText(dropTxt, "hello");
+            File.WriteAllText(dropPng, "not a real png");
+            using (var previewApp = new Lite2allsController(paths, DefaultStateFactory.CreateDefault()))
+            {
+                var wb = new WebBridgeHandler(previewApp.Launcher);
+                AppEntry txtEntry = wb.BuildEntryFromPath(dropTxt);
+                AppEntry pngEntry = wb.BuildEntryFromPath(dropPng);
+                AppEntry dirEntry = wb.BuildEntryFromPath(dropDir);
+                bool missingRejected = false;
+                try { wb.BuildEntryFromPath(Path.Combine(dropDir, "missing.txt")); }
+                catch (ArgumentException) { missingRejected = true; }
+                Check(txtEntry.Name == "notes.txt" && txtEntry.TargetPath == dropTxt &&
+                    pngEntry.Name == "broken.png" && pngEntry.TargetPath == dropPng &&
+                    dirEntry.Name == "drop-test" && dirEntry.TargetPath == dropDir &&
+                    missingRejected, "Desk accepts arbitrary files, folders, and invalid PNG safely");
+                Check(!previewApp.Search.IsDraggingFile && !previewApp.Launcher.CanAcceptSearchDrop,
+                    "Coexistence initial drag/drop state");
+            }
+
             string version = CoreWebView2Environment.GetAvailableBrowserVersionString();
             Check(!string.IsNullOrEmpty(version), "WebView2 Runtime " + version);
         }

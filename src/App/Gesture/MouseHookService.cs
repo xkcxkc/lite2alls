@@ -293,7 +293,8 @@ namespace Lite2alls.App
             int pid;
             if (root == IntPtr.Zero || Win32Interop.GetWindowThreadProcessId(root, out pid) == 0 || pid == ownId)
                 return true;
-            if (root != foreground) return true;
+            IntPtr searchHwnd = app.Search != null ? app.Search.NativeHandle : IntPtr.Zero;
+            if (root != foreground && (searchHwnd == IntPtr.Zero || foreground != searchHwnd)) return true;
             if (Win32Interop.GetClassName(root, className, className.Capacity) == 0) return true;
             switch (className.ToString())
             {
@@ -524,6 +525,12 @@ namespace Lite2alls.App
 
         private void Execute(GestureRule rule, Stroke stroke)
         {
+            IntPtr searchHwnd = app.Search != null ? app.Search.NativeHandle : IntPtr.Zero;
+            if (searchHwnd != IntPtr.Zero && stroke.Window == searchHwnd &&
+                rule.ActionType != GestureActionType.ToggleLauncher &&
+                rule.ActionType != GestureActionType.ToggleQuickSearch &&
+                rule.ActionType != GestureActionType.OpenSettings)
+                return;
             switch (rule.ActionType)
             {
                 case GestureActionType.ToggleLauncher: app.ToggleLauncher(); break;

@@ -164,7 +164,7 @@ namespace Lite2alls.App
                 case "rebuildIndex": App.RebuildSearchIndex(); return true;
                 case "jumpFolder": return await host.ChooseChip(Convert.ToInt32(p["index"]));
                 case "openSettings": host.HideSearch(); App.ShowLauncherView("settings", "quicksearch"); return true;
-                case "open": case "preview": case "copyPath": case "reveal": break;
+                case "open": case "preview": case "copyPath": case "reveal": case "startDrag": break;
                 default: throw new ArgumentException("未知搜索操作");
             }
             // 仅接受当前结果的版本和序号，网页不能自行指定启动路径或参数。
@@ -180,6 +180,8 @@ namespace Lite2alls.App
                 if (app == null) throw new InvalidOperationException("应用已被移除");
                 path = Environment.ExpandEnvironmentVariables(path);
                 if (!File.Exists(path) && !Directory.Exists(path) && File.Exists(app.LnkPath)) path = app.LnkPath;
+                if (method == "startDrag" && !string.IsNullOrEmpty(app.LnkPath) && File.Exists(app.LnkPath))
+                    path = app.LnkPath;
             }
             if (method == "copyPath") { Clipboard.SetText(path); return true; }
             if (method == "open" && host.DialogHandle != IntPtr.Zero)
@@ -196,6 +198,12 @@ namespace Lite2alls.App
             }
             if ((method != "open" || app == null) && !File.Exists(path) && !Directory.Exists(path))
                 throw new FileNotFoundException("目标已移动或无法访问");
+            if (method == "startDrag")
+            {
+                string dragPath = path;
+                host.BeginInvoke(new Action(delegate { host.BeginFileDrag(dragPath); }));
+                return true;
+            }
             if (method == "preview") { host.HideSearch(); App.Peek.OpenFile(path); return true; }
             if (method == "reveal")
             {

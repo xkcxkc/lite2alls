@@ -23,7 +23,8 @@ namespace Lite2alls.App
         private readonly Icon appIcon;
         private WebView2 web;
         private CoreWebView2 core;
-        private bool closing, loaded, dragging;
+        private bool closing, loaded, dragging, dragCancelled, userMoved;
+        private long nativeHandle;
         private int pendingStatus, lastSlice, failures;
         private Point cursorStart, dragStart;
         private int logicalHeight = 156;
@@ -35,6 +36,8 @@ namespace Lite2alls.App
         private Rectangle dialogBounds;
         private string initialText, switchedFolder;
         private List<ExplorerSelectionService.ExplorerFolder> chips = new List<ExplorerSelectionService.ExplorerFolder>();
+        internal IntPtr NativeHandle { get { return new IntPtr(Interlocked.Read(ref nativeHandle)); } }
+        internal bool IsDraggingFile { get; private set; }
         internal IntPtr DialogHandle { get; private set; }
         internal bool Compact { get; private set; }
         internal bool IsExplorerMode { get { return explorer != IntPtr.Zero && DialogHandle == IntPtr.Zero; } }
@@ -57,15 +60,110 @@ namespace Lite2alls.App
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
             BackColor = NeutralColor();
+            QueryContinueDrag += OnQueryContinueFileDrag;
             Deactivate += delegate
             {
-                if (!closing && !controller.Preview) BeginInvoke(new Action(delegate
-                {
-                    if (closing || !Visible || Compact || IsForeground()) return;
-                    if (DialogHandle != IntPtr.Zero && W.GetForegroundWindow() == DialogHandle) Collapse();
-                    else if (controller.State.Search.CloseOnBlur) HideSearch();
-                }));
+                if (!closing && !controller.Preview && IsHandleCreated)
+                    BeginInvoke(new Action(CheckBlur));
             };
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            Interlocked.Exchange(ref nativeHandle, Handle.ToInt64());
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            Interlocked.Exchange(ref nativeHandle, 0L);
+            base.OnHandleDestroyed(e);
+        }
+
+        internal bool OwnsWindow(IntPtr hwnd)
+        {
+            return hwnd != IntPtr.Zero && IsHandleCreated && (hwnd == Handle || W.GetAncestor(hwnd, 3) == Handle);
+        }
+
+        internal void KeepAboveLauncher()
+        {
+            if (closing || !Visible || Compact || DialogHandle != IntPtr.Zero || !IsHandleCreated) return;
+            W.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0010 | 0x0002 | 0x0001);
+        }
+
+        internal void CheckBlur()
+        {
+            if (closing || !Visible || Compact || IsDraggingFile || Controller.Preview || IsForeground()) return;
+            IntPtr fg = W.GetForegroundWindow();
+            if (DialogHandle != IntPtr.Zero)
+            {
+                if (fg == DialogHandle) Collapse();
+                else if (Controller.State.Search.CloseOnBlur) HideSearch();
+                return;
+            }
+            if (Controller.Launcher != null && Controller.Launcher.Visible && Controller.Launcher.OwnsWindow(fg))
+                return;
+            if (Controller.State.Search.CloseOnBlur)
+            {
+                HideSearch();
+                if (Controller.Launcher != null && Controller.Launcher.Visible)
+                    Controller.Launcher.CheckBlur();
+            }
+        }
+
+        private void OnQueryContinueFileDrag(object sender, QueryContinueDragEventArgs e)
+        {
+            bool escape = e.EscapePressed || (W.GetAsyncKeyState(0x1B) & 0x8000) != 0;
+            bool lmbDown = (W.GetAsyncKeyState(0x01) & 0x8000) != 0;
+            if (escape)
+            {
+                dragCancelled = true;
+                e.Action = DragAction.Cancel;
+            }
+            else if (lmbDown) e.Action = DragAction.Continue;
+            else e.Action = DragAction.Drop;
+        }
+
+        internal void BeginFileDrag(string path)
+        {
+            if (closing || Controller.Preview || !Visible || Compact || IsDraggingFile) return;
+            if (string.IsNullOrWhiteSpace(path) || (!File.Exists(path) && !Directory.Exists(path)))
+            {
+                Notify("dragEnded", null);
+                return;
+            }
+            if ((W.GetAsyncKeyState(0x01) & 0x8000) == 0)
+            {
+                Notify("dragEnded", null);
+                return;
+            }
+            IsDraggingFile = true;
+            dragCancelled = false;
+            try
+            {
+                W.ReleaseCapture();
+                var files = new System.Collections.Specialized.StringCollection();
+                files.Add(path);
+                var data = new DataObject();
+                data.SetFileDropList(files);
+                DragDropEffects effect = DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Link);
+                if (effect == DragDropEffects.None && !dragCancelled &&
+                    Controller.Launcher != null && Controller.Launcher.CanAcceptSearchDrop)
+                {
+                    Point pt = Cursor.Position;
+                    IntPtr hit = W.WindowFromPoint(pt);
+                    IntPtr root = hit != IntPtr.Zero ? W.GetAncestor(hit, 2) : IntPtr.Zero;
+                    if (root == Controller.Launcher.Handle)
+                        Controller.Launcher.AddDroppedPathFromSearch(path);
+                }
+            }
+            catch (Exception ex) { Controller.Report("文件拖放失败: " + ex.Message); }
+            finally
+            {
+                IsDraggingFile = false;
+                Notify("dragEnded", null);
+                if (!closing && Visible && IsHandleCreated) BeginInvoke(new Action(CheckBlur));
+            }
         }
 
         protected override CreateParams CreateParams
@@ -156,7 +254,9 @@ namespace Lite2alls.App
             }
             if (!dragging) return;
             Point p = Cursor.Position;
-            Location = new Point(dragStart.X + p.X - cursorStart.X, dragStart.Y + p.Y - cursorStart.Y);
+            Point next = new Point(dragStart.X + p.X - cursorStart.X, dragStart.Y + p.Y - cursorStart.Y);
+            if (method == "dragMove" && next != Location) userMoved = true;
+            Location = next;
             dragging = method != "endDrag";
             Slice(!dragging);
         }
@@ -242,7 +342,8 @@ namespace Lite2alls.App
             if (!Controller.Preview && Compact && W.GetForegroundWindow() != DialogHandle) { HideSearch(); return; }
             if (!Controller.Preview && explorer != IntPtr.Zero && !Visible && W.GetForegroundWindow() != explorer)
             { HideSearch(); return; }
-            PositionSearch();
+            if (!Visible || !userMoved || Compact || DialogHandle != IntPtr.Zero || explorer != IntPtr.Zero)
+                PositionSearch();
             if (!Visible)
             {
                 CaptureMonitorBackdrop();
@@ -386,7 +487,15 @@ namespace Lite2alls.App
 
         internal void Dismiss()
         {
-            if (DialogHandle == IntPtr.Zero || Compact) { HideSearch(); return; }
+            if (DialogHandle == IntPtr.Zero || Compact)
+            {
+                bool returnToLauncher = DialogHandle == IntPtr.Zero && !Controller.Preview &&
+                    Controller.Launcher != null && Controller.Launcher.Visible && IsForeground();
+                HideSearch();
+                if (returnToLauncher && Controller.Launcher.Visible)
+                    W.SetForegroundWindow(Controller.Launcher.Handle);
+                return;
+            }
             W.SetForegroundWindow(DialogHandle);
             Collapse();
         }
@@ -425,7 +534,7 @@ namespace Lite2alls.App
             LocalEntries = null;
             DialogHandle = explorer = IntPtr.Zero;
             chips.Clear();
-            dragging = false;
+            dragging = userMoved = false;
             bridge.Cancel();
             if (!Visible) return;
             Notify("hidden", null);
@@ -475,7 +584,7 @@ namespace Lite2alls.App
         private async void EnsureBrowser()
         {
             if (web != null || closing) return;
-            var w = web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = NeutralColor() };
+            var w = web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = NeutralColor(), AllowExternalDrop = false };
             Controls.Add(w);
             try
             {
