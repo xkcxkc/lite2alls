@@ -27,6 +27,7 @@ namespace Lite2alls.App
         private readonly OfficeOverlayForm overlay;
         private readonly ExplorerSelectionService selection = new ExplorerSelectionService();
         private readonly KeyboardHookService hook;
+        private readonly Icon appIcon;
         private bool closing, dragging, resizing, stepping, userResizedThisSession, maximized;
         private Rectangle restoreBounds;
         private RectangleF stage;
@@ -40,6 +41,8 @@ namespace Lite2alls.App
             Resources = new Lite2allsResources(paths, ScreenBackdrop);
             bridge = new PeekBridgeHandler(this, paths);
             Text = "Lite2alls 快览";
+            appIcon = W.LoadAppWindowIcon();
+            if (appIcon != null) Icon = appIcon;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             StartPosition = FormStartPosition.Manual;
@@ -594,6 +597,7 @@ namespace Lite2alls.App
             }
             overlay.Dispose();
             ScreenBackdrop.Dispose();
+            if (appIcon != null) appIcon.Dispose();
             base.OnFormClosing(e);
         }
     }

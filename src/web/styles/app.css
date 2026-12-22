@@ -71,8 +71,9 @@ aside,main,#rail,#content { min-width:0; min-height:0; display:flex; flex-direct
 aside { background:var(--rail); box-shadow:inset -1px 0 var(--hair); padding:0 12px 13px; transition:background var(--quick) }
 header { display:flex; flex:none; height:60px; align-items:center }
 .drag { cursor:default; touch-action:none }
-.brand { margin:0 -12px; padding:1px 21px 0; gap:9px; font-size:17px; font-weight:650; letter-spacing:-.55px }
-.brand span { font-size:12px; color:var(--muted); font-weight:450; letter-spacing:0 }
+.brand { margin:0 -12px; padding:1px 14px 0; gap:6px; font-size:15px; font-weight:650; letter-spacing:-.45px; white-space:nowrap }
+.brand-icon { width:22px; height:22px; flex:none; border-radius:6px; display:block }
+.brand span { font-size:11px; color:var(--muted); font-weight:450; letter-spacing:0; white-space:nowrap }
 #rail,#content { flex:1 }
 .eyebrow { margin:10px 12px 8px; font-size:11.5px; font-weight:600; color:var(--muted); letter-spacing:.4px }
 .categories,.settings-nav { position:relative; display:grid; grid-auto-rows:38px; gap:4px; flex-shrink:1; padding:3px 2px 9px }

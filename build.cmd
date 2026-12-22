@@ -20,17 +20,24 @@ tests\Lite2alls.Tests.exe
 if not "%errorlevel%"=="0" exit /b 1
 
 echo [3/6] Syncing WebView2 DLLs and web assets to dist\Lite2alls\ ...
+for %%D in (Microsoft.Web.WebView2.Core.dll Microsoft.Web.WebView2.WinForms.dll WebView2Loader.dll) do (
+    if not exist "lib\webview2\%%D" (
+        echo [ERROR] Missing lib\webview2\%%D. Download NuGet package Microsoft.Web.WebView2 (1.0.2903.40^) and copy the 3 DLLs into lib\webview2\.
+        exit /b 1
+    )
+)
 if not exist "dist\Lite2alls" mkdir "dist\Lite2alls" || exit /b 1
 copy /Y "lib\webview2\*.dll" "dist\Lite2alls\" >nul
 if errorlevel 1 exit /b 1
-robocopy "src\web" "dist\Lite2alls\web" /MIR /NFL /NDL /NJH /NJS /NC /NS /NP >nul
+robocopy "src\web" "dist\Lite2alls\web" /MIR /XF validate.mjs /NFL /NDL /NJH /NJS /NC /NS /NP >nul
 if errorlevel 8 (
     echo [ERROR] Failed to mirror src\web to dist\Lite2alls\web
     exit /b 1
 )
+if exist "dist\Lite2alls\web\validate.mjs" del /Q "dist\Lite2alls\web\validate.mjs"
 
 echo [4/6] Compiling dist\Lite2alls\Lite2alls.exe ...
-"%CSC%" %FLAGS% /target:winexe /out:dist\Lite2alls\Lite2alls.exe /win32manifest:src\App\app.manifest %BCL% /lib:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF" /r:UIAutomationClient.dll /r:UIAutomationTypes.dll /r:WindowsBase.dll /r:Microsoft.CSharp.dll /r:lib\webview2\Microsoft.Web.WebView2.Core.dll /r:lib\webview2\Microsoft.Web.WebView2.WinForms.dll src\Core\*.cs src\App\Native\*.cs src\App\Gesture\*.cs src\App\Host\*.cs src\App\Program.cs
+"%CSC%" %FLAGS% /target:winexe /out:dist\Lite2alls\Lite2alls.exe /win32manifest:src\App\app.manifest /win32icon:src\App\Assets\lite2alls.ico /resource:src\App\Assets\lite2alls_tray.ico,Lite2alls.TrayIcon.ico %BCL% /lib:"%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\WPF" /r:UIAutomationClient.dll /r:UIAutomationTypes.dll /r:WindowsBase.dll /r:Microsoft.CSharp.dll /r:lib\webview2\Microsoft.Web.WebView2.Core.dll /r:lib\webview2\Microsoft.Web.WebView2.WinForms.dll src\Core\*.cs src\App\Native\*.cs src\App\Gesture\*.cs src\App\Host\*.cs src\App\Program.cs
 if not "%errorlevel%"=="0" exit /b 1
 
 echo [5/6] Running Lite2alls.exe --test ...

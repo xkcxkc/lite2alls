@@ -18,6 +18,8 @@ namespace Lite2alls.App
         internal const int WM_ENTERSIZEMOVE = 0x0231;
         internal const int WM_EXITSIZEMOVE = 0x0232;
         internal const int CS_DROPSHADOW = 0x00020000;
+        internal const int SM_CXSMICON = 49;
+        internal const int SM_CYSMICON = 50;
 
         internal delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
         internal delegate IntPtr LowLevelMouseProc(int code, IntPtr message, IntPtr data);
@@ -204,6 +206,31 @@ namespace Lite2alls.App
         internal static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
         [DllImport("user32.dll")]
         internal static extern bool DestroyIcon(IntPtr icon);
+        [DllImport("user32.dll")]
+        internal static extern int GetSystemMetrics(int index);
+
+        internal static Icon LoadAppWindowIcon()
+        {
+            try
+            {
+                return Icon.ExtractAssociatedIcon(System.Windows.Forms.Application.ExecutablePath);
+            }
+            catch (Exception) { return null; }
+        }
+
+        internal static Icon LoadTrayIcon()
+        {
+            try
+            {
+                var size = new Size(Math.Max(16, GetSystemMetrics(SM_CXSMICON)), Math.Max(16, GetSystemMetrics(SM_CYSMICON)));
+                using (System.IO.Stream stream = typeof(Win32Interop).Assembly.GetManifestResourceStream("Lite2alls.TrayIcon.ico"))
+                {
+                    if (stream != null) return new Icon(stream, size);
+                }
+            }
+            catch (Exception) { }
+            return LoadAppWindowIcon();
+        }
         [DllImport("user32.dll")]
         internal static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")]

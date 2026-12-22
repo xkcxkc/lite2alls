@@ -145,6 +145,11 @@ namespace Lite2alls.App
             byte[] icon = new ShellIconExtractor(cache).ExtractBestIconPng(@"C:\Windows\notepad.exe");
             Check(IconCacheStore.IsPng(icon), "ShellIconExtractor PNG");
 
+            using (Icon trayIc = Win32Interop.LoadTrayIcon())
+                Check(trayIc != null && trayIc.Width >= 16, "Embedded TrayIcon " + (trayIc == null ? "null" : trayIc.Width + "x" + trayIc.Height));
+            using (Icon appIc = Win32Interop.LoadAppWindowIcon())
+                Check(appIc != null && appIc.Width >= 16, "Embedded AppIcon " + (appIc == null ? "null" : appIc.Width + "x" + appIc.Height));
+
             using (var hud = GestureHudWindow.RenderToBitmap("快览选中文件", "Lite2alls · RIGHT", true, "#F59E42", 18))
                 Check(hud.Width > hud.Height && hud.GetPixel(0, 0).A == 0 && hud.GetPixel(hud.Width / 2, hud.Height / 2).A > 150,
                     "Liquid Glass HUD " + hud.Width + "x" + hud.Height);

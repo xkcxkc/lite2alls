@@ -29,6 +29,7 @@ namespace Lite2alls.App
         private readonly WebBridgeHandler bridge;
         private readonly Timer idle = new Timer { Interval = 180000 };
         private readonly Timer retry = new Timer { Interval = 1500 };
+        private readonly Icon appIcon;
         private WebView2 web;
         private bool dragging, resizing, maximized, positioned, closing, loaded, registered, zoomNormalized;
         private Rectangle restoreBounds;
@@ -47,6 +48,8 @@ namespace Lite2alls.App
             Resources = new Lite2allsResources(Paths, ScreenBackdrop);
             bridge = new WebBridgeHandler(this);
             Text = "Lite2alls";
+            appIcon = W.LoadAppWindowIcon();
+            if (appIcon != null) Icon = appIcon;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
@@ -550,6 +553,7 @@ namespace Lite2alls.App
                 retry.Dispose();
                 ReleaseWeb();
                 ScreenBackdrop.Dispose();
+                if (appIcon != null) appIcon.Dispose();
             }
             base.Dispose(disposing);
         }

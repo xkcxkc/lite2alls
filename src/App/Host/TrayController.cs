@@ -1,6 +1,5 @@
 using System;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
 namespace Lite2alls.App
@@ -9,7 +8,7 @@ namespace Lite2alls.App
     {
         private readonly NotifyIcon tray;
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
-        private readonly Icon icon = CreateIcon();
+        private readonly Icon icon = Win32Interop.LoadTrayIcon();
 
         internal TrayController(Lite2allsController app, MouseHookService gestures)
         {
@@ -34,41 +33,12 @@ namespace Lite2alls.App
             };
         }
 
-        private static Icon CreateIcon()
-        {
-            using (var bmp = new Bitmap(64, 64))
-            using (var g = Graphics.FromImage(bmp))
-            using (var path = new GraphicsPath())
-            using (var glass = new LinearGradientBrush(new Rectangle(0, 0, 64, 64),
-                Color.FromArgb(245, 58, 128, 224), Color.FromArgb(250, 22, 34, 72), 55f))
-            using (var border = new Pen(Color.FromArgb(180, 255, 255, 255), 2.5f))
-            using (var dot = new SolidBrush(Color.FromArgb(116, 240, 232)))
-            using (var pen = new Pen(Color.White, 6))
-            {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                path.AddArc(2, 2, 28, 28, 180, 90);
-                path.AddArc(34, 2, 28, 28, 270, 90);
-                path.AddArc(34, 34, 28, 28, 0, 90);
-                path.AddArc(2, 34, 28, 28, 90, 90);
-                path.CloseFigure();
-                g.FillPath(glass, path);
-                g.DrawPath(border, path);
-                pen.StartCap = pen.EndCap = LineCap.Round;
-                pen.LineJoin = LineJoin.Round;
-                g.DrawLines(pen, new[] { new Point(19, 17), new Point(19, 44), new Point(40, 44) });
-                g.FillEllipse(dot, 36, 15, 13, 13);
-                IntPtr handle = bmp.GetHicon();
-                try { using (var source = Icon.FromHandle(handle)) return (Icon)source.Clone(); }
-                finally { Win32Interop.DestroyIcon(handle); }
-            }
-        }
-
         public void Dispose()
         {
             tray.Visible = false;
             tray.Dispose();
             menu.Dispose();
-            icon.Dispose();
+            if (icon != null) icon.Dispose();
         }
     }
 }

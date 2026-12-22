@@ -1,6 +1,8 @@
-# Build outputs & local test binaries
+# Build outputs & third-party binary dependencies
 dist/
-tests/*.exe
+lib/
+*.dll
+*.exe
 *.pdb
 *.log
 *.tmp

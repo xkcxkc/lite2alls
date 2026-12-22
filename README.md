@@ -30,6 +30,10 @@
 - 提供液态玻璃（Liquid Glass）与毛玻璃两种外观风格，可在设置中调整模糊、透明度等参数
 - 单进程、单托盘图标运行，启动台、手势与预览共享统一设置界面
 
+## 下载使用
+
+前往 [Releases](https://github.com/xkcxkc/lite2alls/releases) 下载最新压缩包（如 `Lite2alls-v1.0.0-win-x64.zip`），解压后直接运行 `Lite2alls.exe` 即可。
+
 ## 运行环境
 
 - Windows 10 / 11（64 位）
@@ -39,7 +43,13 @@
 
 ## 从源码构建
 
-项目使用 Windows 自带的 `.NET Framework 4.8` 编译器（`csc.exe`）直接编译，随仓库附带 WebView2 依赖库，无需安装 Visual Studio 或联网拉取包：
+仓库仅包含源码与图标资源。构建前请先从 NuGet 包 `Microsoft.Web.WebView2`（版本 `1.0.2903.40`）中提取以下 3 个文件放入 `lib\webview2\` 目录：
+
+- `Microsoft.Web.WebView2.Core.dll`
+- `Microsoft.Web.WebView2.WinForms.dll`
+- `WebView2Loader.dll`
+
+然后使用 Windows 自带的 `.NET Framework 4.8` 编译器（`csc.exe`）直接编译，无需安装 Visual Studio：
 
 ```bat
 git clone https://github.com/xkcxkc/lite2alls.git
@@ -47,7 +57,7 @@ cd lite2alls
 build.cmd
 ```
 
-编译完成后，可执行文件位于 `dist\Lite2alls\Lite2alls.exe`。
+编译完成后，可执行文件与运行所需依赖位于 `dist\Lite2alls\` 目录。
 
 ## 命令行参数
 
