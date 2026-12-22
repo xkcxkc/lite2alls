@@ -53,6 +53,7 @@ namespace Lite2alls.App
             internal readonly bool Enabled, IgnoreFullScreen;
             internal readonly int ThresholdSquared, Timeout;
             internal readonly HashSet<string> Excluded;
+            internal readonly HashSet<string> FullScreenAllowed;
 
             internal Options(GestureSettings settings)
             {
@@ -61,6 +62,8 @@ namespace Lite2alls.App
                 Timeout = Math.Max(1, settings.TimeoutMs);
                 ThresholdSquared = settings.StartDistance * settings.StartDistance;
                 Excluded = new HashSet<string>(settings.ExcludeProcesses, StringComparer.OrdinalIgnoreCase);
+                FullScreenAllowed = new HashSet<string>(settings.FullScreenAllowProcesses ?? new List<string>(),
+                    StringComparer.OrdinalIgnoreCase);
             }
         }
 
@@ -304,7 +307,7 @@ namespace Lite2alls.App
                 case "TopLevelWindowForOverflowXamlIsland":
                 case "#32768": return true;
             }
-            if (!config.IgnoreFullScreen) return false;
+            if (!config.IgnoreFullScreen || config.FullScreenAllowed.Contains(processName)) return false;
             Win32Interop.WindowBounds rect;
             var info = new Win32Interop.MonitorData { Size = 40 };
             if (!Win32Interop.GetWindowRect(foreground, out rect) ||

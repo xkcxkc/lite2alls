@@ -632,6 +632,34 @@ internal static class Lite2allsTests
                 Check(v1Store.Load().Peek.CloseOnBlur, "v3 用户手动开启 CloseOnBlur 应保留");
             });
 
+            Test("手势 全屏放行默认豁免 Chrome 且支持自定义全屏豁免名单", delegate
+            {
+                var state = DefaultStateFactory.CreateDefault();
+                var g = state.Gesture;
+                Check(!g.ShouldIgnoreFullScreen("chrome.exe"), "Chrome 全屏应启用手势");
+                Check(!g.ShouldIgnoreFullScreen("Chrome.exe"), "进程名应忽略大小写");
+                Check(g.ShouldIgnoreFullScreen("game.exe"), "其他全屏程序应放行右键");
+
+                g.FullScreenAllowProcesses = null;
+                state.Normalize();
+                Equal(1, g.FullScreenAllowProcesses.Count);
+                Equal("chrome.exe", g.FullScreenAllowProcesses[0]);
+
+                g.FullScreenAllowProcesses = new List<string> { " Edge.exe ", "edge.exe", null, " " };
+                state.Normalize();
+                Equal(1, g.FullScreenAllowProcesses.Count);
+                Equal("Edge.exe", g.FullScreenAllowProcesses[0]);
+                Check(!g.ShouldIgnoreFullScreen("EDGE.EXE"), "自定义全屏豁免应生效");
+                Check(g.ShouldIgnoreFullScreen("chrome.exe"), "自定义名单应替换默认名单");
+
+                g.FullScreenAllowProcesses.Clear();
+                state.Normalize();
+                Equal(0, g.FullScreenAllowProcesses.Count);
+                Check(g.ShouldIgnoreFullScreen("chrome.exe"), "清空名单后 Chrome 全屏应放行右键");
+                g.IgnoreFullScreen = false;
+                Check(!g.ShouldIgnoreFullScreen("game.exe"), "关闭全屏放行后应启用手势");
+            });
+
             Test("手势 DTW 匹配与 QuickPeekSelected 动作校验", delegate
             {
                 var s = DefaultStateFactory.CreateDefault();

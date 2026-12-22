@@ -70,7 +70,7 @@ export function settingsView(ctx) {
   const {rail,toolbar,content,$,state,signal}=ctx;
   const {Gesture:g,Glass:glass,Peek:peek,Search:search}=state;
   const update=state.Update||{AutoCheck:true,MirrorPrefix:''};
-  const appVer=ctx.version||'1.2.0';
+  const appVer=ctx.version||'1.2.1';
   toolbar.innerHTML='<h1>偏好设置</h1><span class="subtitle">Lite2alls</span><span class="spacer"></span><small>'+(preview?'本地预览':'更改自动保存')+'</small>';
   rail.innerHTML=`<div class="eyebrow">统一设置</div><div class="settings-nav">${sections.map(([id,key,title])=>
     `<button data-anchor="${id}">${icon(key,18)}${title}</button>`).join('')}</div>`;
@@ -105,11 +105,14 @@ export function settingsView(ctx) {
       ${range('起笔距离','Gesture','StartDistance',1,Math.max(60,g.StartDistance),1,' px')}
       ${range('长按恢复右键','Gesture','TimeoutMs',1,Math.max(3000,g.TimeoutMs),1,' ms')}
       ${range('匹配灵敏度','Gesture','Sensitive',0,100)}
-      ${row('全屏时放行右键',toggle('Gesture','IgnoreFullScreen',g.IgnoreFullScreen,'全屏放行'))}
+      ${row('全屏时放行右键',toggle('Gesture','IgnoreFullScreen',g.IgnoreFullScreen,'全屏放行'),'全屏游戏/播放器等自动放行右键；下方名单内的程序全屏仍保持启用手势')}
+      <div class="exclude"><form id="fs-allow-form" class="inline"><label for="fs-process">全屏仍启用手势</label><span class="spacer"></span>
+        <input id="fs-process" placeholder="chrome.exe" required><button title="添加进程">${icon('plus')}</button></form>
+        <div id="fs-allow-chips" class="chips"></div></div>
       ${row('轨迹主色',`<div class="inline">${colors.map(c=>`<button class="swatch" style="--color:${c}" data-color="${c}" title="${c}">${icon('check',14)}</button>`).join('')}</div>`)}
-      <div class="exclude"><form class="inline"><label for="process">排除进程</label><span class="spacer"></span>
+      <div class="exclude"><form id="exclude-form" class="inline"><label for="process">排除进程</label><span class="spacer"></span>
         <input id="process" placeholder="Photoshop.exe" required><button title="添加进程">${icon('plus')}</button></form>
-        <div class="chips"></div></div>
+        <div id="exclude-chips" class="chips"></div></div>
     `)}
     ${section(2,`
       ${row('启用文件快览 (QuickPeek)',toggle('Peek','Enabled',peek.Enabled,'启用文件快览'),'快览和快速搜索都关闭时自动卸载键盘钩子')}
@@ -248,28 +251,32 @@ export function settingsView(ctx) {
     };
     update();
   }
-  function chips(){
-    const box=$('.chips');
-    box.replaceChildren();
-    for(const name of ctx.state.Gesture.ExcludeProcesses) {
-      const b=document.createElement('button');
-      b.innerHTML=esc(name)+icon('close',13);
-      b.onclick=()=>{
-        ctx.patch('Gesture',{ExcludeProcesses:ctx.state.Gesture.ExcludeProcesses.filter(n=>n!==name)},true);
-        chips();
-      };
-      box.append(b);
+  function bindProcessChips(formSel,inputSel,chipsSel,key){
+    const input=$(inputSel), box=$(chipsSel);
+    function save(names){
+      ctx.patch('Gesture',{[key]:names},true);
+      render();
     }
+    function render(){
+      box.replaceChildren();
+      for(const name of ctx.state.Gesture[key]){
+        const b=document.createElement('button');
+        b.innerHTML=esc(name)+icon('close',13);
+        b.onclick=()=>save(ctx.state.Gesture[key].filter(n=>n!==name));
+        box.append(b);
+      }
+    }
+    $(formSel).onsubmit=e=>{
+      e.preventDefault();
+      const text=input.value.trim(), names=ctx.state.Gesture[key];
+      if(!text || /[\\/:*?"<>|]/.test(text)) return ctx.toast('请输入进程文件名');
+      if(!names.some(n=>n.toLowerCase()===text.toLowerCase())) save([...names,text]);
+      input.value='';
+    };
+    render();
   }
-  chips();
-  $('.exclude form').onsubmit=e=>{
-    e.preventDefault();
-    const input=$('#process'), text=input.value.trim(), names=ctx.state.Gesture.ExcludeProcesses;
-    if(!text || /[\\/:*?"<>|]/.test(text)) return ctx.toast('请输入进程文件名');
-    if(!names.some(n=>n.toLowerCase()===text.toLowerCase())) ctx.patch('Gesture',{ExcludeProcesses:[...names,text]},true);
-    input.value='';
-    chips();
-  };
+  bindProcessChips('#fs-allow-form','#fs-process','#fs-allow-chips','FullScreenAllowProcesses');
+  bindProcessChips('#exclude-form','#process','#exclude-chips','ExcludeProcesses');
   $('#open-recent-peek').onclick=()=>preview?ctx.toast('预览模式不弹出独立快览'):rpc('openQuickPeekRecent').catch(e=>ctx.toast(e.message));
   bindSearchSettings(ctx,signal);
   bindUpdateSettings(ctx,signal);

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Lite2alls.Core
 {
@@ -44,6 +45,10 @@ namespace Lite2alls.Core
 
             GestureSettings s = Gesture = Gesture ?? new GestureSettings();
             s.ExcludeProcesses = s.ExcludeProcesses ?? new List<string> { "Photoshop.exe" };
+            s.FullScreenAllowProcesses = s.FullScreenAllowProcesses == null
+                ? new List<string> { "chrome.exe" }
+                : s.FullScreenAllowProcesses.Where(name => !string.IsNullOrWhiteSpace(name))
+                    .Select(name => name.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             s.Rules = s.Rules ?? new List<GestureRule>();
             s.Templates = s.Templates ?? new List<GestureTemplate>();
             s.Rules.RemoveAll(r => r == null || string.IsNullOrWhiteSpace(r.Sign));
@@ -218,11 +223,20 @@ namespace Lite2alls.Core
     {
         public bool Enabled = true, IgnoreFullScreen = true;
         public List<string> ExcludeProcesses = new List<string> { "Photoshop.exe" };
+        public List<string> FullScreenAllowProcesses = new List<string> { "chrome.exe" };
         public int StartDistance = 5, TimeoutMs = 1000, Sensitive = 50, HudFontSize = 18, HudOffset = 150;
         public string TrailColor = "#F59E42", FailColor = "#94A3B8";
         public double TrailWidth = 3.5;
         public List<GestureRule> Rules = new List<GestureRule>();
         public List<GestureTemplate> Templates = new List<GestureTemplate>();
+
+        public bool ShouldIgnoreFullScreen(string processName)
+        {
+            if (!IgnoreFullScreen) return false;
+            if (!string.IsNullOrWhiteSpace(processName) && FullScreenAllowProcesses != null &&
+                FullScreenAllowProcesses.Contains(processName, StringComparer.OrdinalIgnoreCase)) return false;
+            return true;
+        }
     }
 
     public static class GestureActionType
