@@ -70,6 +70,11 @@ namespace Lite2alls.App
                             if (host.Preview) throw new InvalidOperationException("截图模式只允许读取预览数据");
                             data = await host.Controller.LaunchAsync(Find(host.State, Required(p, "appId")), host);
                         }
+                        else if (method == "relaunchAsAdmin")
+                        {
+                            if (host.Preview) throw new InvalidOperationException("截图模式禁止以管理员身份重启");
+                            data = await host.Controller.RelaunchAsAdminAsync(host);
+                        }
                         else if (method == "checkUpdate")
                         {
                             if (host.Preview) throw new InvalidOperationException("截图模式禁止检查更新");

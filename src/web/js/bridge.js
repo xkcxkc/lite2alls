@@ -28,7 +28,7 @@ export function rpc(method, params = {}, files) {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(Error('宿主响应超时 · ' + method));
-    }, /^(pick|setStartup|migrate|launch|commit|import|preview|checkUpdate|applyUpdate)/.test(method) ? 300000 : 15000);
+    }, /^(pick|setStartup|migrate|launch|relaunchAsAdmin|commit|import|preview|checkUpdate|applyUpdate)/.test(method) ? 300000 : 15000);
     pending.set(id,{method,timer,resolve,reject});
     try {
       const request = {id, method, params};

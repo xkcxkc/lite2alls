@@ -660,6 +660,33 @@ internal static class Lite2allsTests
                 Check(!g.ShouldIgnoreFullScreen("game.exe"), "关闭全屏放行后应启用手势");
             });
 
+            Test("手势 全屏判定排除桌面、普通最大化窗口及非全屏客户端", delegate
+            {
+                var g = DefaultStateFactory.CreateDefault().Gesture;
+                const uint popup = 0x80000000u;
+                const uint maximized = 0x01000000u | 0x00C00000u | 0x00040000u;
+                foreach (string cls in new[] { "Progman", "WorkerW", "workerw" })
+                    Check(!FullScreenPolicy.IsFullScreenWindow(cls, "explorer.exe", popup,
+                        0, 0, 1920, 1080, 0, 0, 1920, 1080, false, g), cls + " 桌面应启用手势");
+                Check(!FullScreenPolicy.IsFullScreenWindow("Other", "explorer.exe", popup,
+                    0, 0, 1920, 1080, 0, 0, 1920, 1080, true, g), "桌面或外壳句柄应启用手势");
+                Check(!FullScreenPolicy.IsFullScreenWindow("App", "app.exe", maximized,
+                    0, 0, 1920, 1080, 0, 0, 1920, 1080, false, g), "普通最大化窗口应启用手势");
+                Check(!FullScreenPolicy.IsFullScreenWindow("Chrome_WidgetWin_1", "LeagueClientUx.exe", popup,
+                    320, 180, 1600, 900, 0, 0, 1920, 1080, false, g), "窗口化客户端应启用手势");
+                Check(FullScreenPolicy.IsFullScreenWindow("Game", "League of Legends.exe", popup,
+                    0, 0, 1920, 1080, 0, 0, 1920, 1080, false, g), "全屏游戏应放行右键");
+                Check(!FullScreenPolicy.IsFullScreenWindow("Chrome_WidgetWin_1", "chrome.exe", popup,
+                    0, 0, 1920, 1080, 0, 0, 1920, 1080, false, g), "Chrome F11 应启用手势");
+                Check(FullScreenPolicy.IsSystemIgnoredClass("Shell_TrayWnd"), "应跳过任务栏");
+                Check(!FullScreenPolicy.IsSystemIgnoredClass("Chrome_WidgetWin_1"), "不应跳过浏览器窗口");
+                Check(FullScreenPolicy.IsFullScreenWindow("Game", popup,
+                    -1921, 0, 0, 1080, -1920, 0, 0, 1080, false, true, false), "应识别左侧副屏全屏");
+                g.IgnoreFullScreen = false;
+                Check(!FullScreenPolicy.IsFullScreenWindow("Game", "game.exe", popup,
+                    0, 0, 1920, 1080, 0, 0, 1920, 1080, false, g), "关闭全屏放行后应启用手势");
+            });
+
             Test("手势 DTW 匹配与 QuickPeekSelected 动作校验", delegate
             {
                 var s = DefaultStateFactory.CreateDefault();

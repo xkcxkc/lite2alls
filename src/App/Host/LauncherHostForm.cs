@@ -450,6 +450,7 @@ namespace Lite2alls.App
                 backdrop = BackdropInfo(),
                 conflicts = conflicts,
                 preview = Preview,
+                elevated = W.IsCurrentProcessElevated(),
                 captureExcluded = false,
                 version = AppVersion.Current
             };

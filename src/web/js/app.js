@@ -236,6 +236,7 @@ async function loadState(first=false) {
   ctx.state = data.state;
   ctx.conflicts = data.conflicts || [];
   ctx.captureExcluded = data.captureExcluded;
+  ctx.elevated = !!data.elevated;
   if (data.version) ctx.version = data.version;
   if (data.anchor) ctx.anchor = data.anchor;
   html.toggleAttribute('data-preview',preview);

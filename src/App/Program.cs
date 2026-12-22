@@ -9,7 +9,6 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Lite2alls.Core;
-using Map = System.Collections.Generic.Dictionary<string, object>;
 
 namespace Lite2alls.App
 {
@@ -39,10 +38,16 @@ namespace Lite2alls.App
                     finally { Clean(temp); }
                 }
 
-                if (!SingleInstanceIpc.ValidArgs(args)) return 2;
+                bool relaunch = args.Length == 1 && args[0] == "--relaunch";
+                if (!relaunch && !SingleInstanceIpc.ValidArgs(args)) return 2;
                 if (args[0] == "--preview") args[1] = Path.GetFullPath(args[1]);
-                using (var ipc = new SingleInstanceIpc())
+                using (var ipc = AcquireInstance(relaunch))
                 {
+                    if (relaunch)
+                    {
+                        if (!ipc.IsPrimary) return 1;
+                        args = new[] { "--show" };
+                    }
                     if (!ipc.IsPrimary) return ipc.Send(args) ? 0 : 1;
                     if (mode == "--exit") return 0;
                     using (var app = new Lite2allsController(new AppPaths(), null))
@@ -71,6 +76,19 @@ namespace Lite2alls.App
                 return 1;
             }
             finally { OfficePreviewHost.Cleanup(); }
+        }
+
+        private static SingleInstanceIpc AcquireInstance(bool relaunch)
+        {
+            // 提权进程先等旧实例释放互斥体，避免把重启请求转发回旧实例。
+            var ipc = new SingleInstanceIpc();
+            for (int retry = 0; relaunch && !ipc.IsPrimary && retry < 30; retry++)
+            {
+                ipc.Dispose();
+                Thread.Sleep(200);
+                ipc = new SingleInstanceIpc();
+            }
+            return ipc;
         }
 
         private static void Clean(AppPaths paths)

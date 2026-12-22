@@ -2,6 +2,7 @@ using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
+using System.Security.Principal;
 using System.Text;
 
 namespace Lite2alls.App
@@ -10,6 +11,9 @@ namespace Lite2alls.App
     {
         internal const int WH_KEYBOARD_LL = 13;
         internal const int WH_MOUSE_LL = 14;
+        internal const int GWL_STYLE = -16;
+        internal const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+        internal const uint TH32CS_SNAPPROCESS = 0x00000002u;
         internal const uint WDA_EXCLUDEFROMCAPTURE = 0x11;
         internal const int ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
         internal const int SHIL_EXTRALARGE = 2, SHIL_JUMBO = 4;
@@ -34,6 +38,18 @@ namespace Lite2alls.App
 
         [StructLayout(LayoutKind.Sequential)]
         internal struct WindowBounds { internal int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct PROCESSENTRY32W
+        {
+            internal uint dwSize, cntUsage, th32ProcessID;
+            internal UIntPtr th32DefaultHeapID;
+            internal uint th32ModuleID, cntThreads, th32ParentProcessID;
+            internal int pcPriClassBase;
+            internal uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            internal string szExeFile;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         internal struct MINMAXINFO
@@ -169,6 +185,45 @@ namespace Lite2alls.App
         internal static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref int length);
         [DllImport("kernel32.dll")]
         internal static extern bool CloseHandle(IntPtr handle);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        internal static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+        internal static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        internal static string LookupProcessNameBySnapshot(int pid)
+        {
+            if (pid <= 0) return "";
+            IntPtr snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snapshot == new IntPtr(-1) || snapshot == IntPtr.Zero) return "";
+            try
+            {
+                var entry = new PROCESSENTRY32W { dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W)) };
+                if (!Process32FirstW(snapshot, ref entry)) return "";
+                do
+                {
+                    if (entry.th32ProcessID == (uint)pid) return entry.szExeFile ?? "";
+                } while (Process32NextW(snapshot, ref entry));
+                return "";
+            }
+            finally { CloseHandle(snapshot); }
+        }
+
+        internal static bool IsCurrentProcessElevated()
+        {
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
+                return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+        }
+
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetDesktopWindow();
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetShellWindow();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        internal static extern int GetWindowLong(IntPtr hwnd, int index);
+        [DllImport("dwmapi.dll")]
+        internal static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out WindowBounds rect, int cbAttribute);
         [DllImport("user32.dll")]
         internal static extern bool GetWindowRect(IntPtr window, out WindowBounds rect);
         [DllImport("user32.dll")]

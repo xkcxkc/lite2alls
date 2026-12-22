@@ -70,7 +70,9 @@ export function settingsView(ctx) {
   const {rail,toolbar,content,$,state,signal}=ctx;
   const {Gesture:g,Glass:glass,Peek:peek,Search:search}=state;
   const update=state.Update||{AutoCheck:true,MirrorPrefix:''};
-  const appVer=ctx.version||'1.2.1';
+  const appVer=ctx.version||'1.2.2';
+  const privilege=ctx.elevated?'当前：管理员权限（支持在管理员窗口内使用手势）':
+    '当前：标准用户（如需在管理员权限客户端如部分游戏客户端内使用手势，可提权重启）';
   toolbar.innerHTML='<h1>偏好设置</h1><span class="subtitle">Lite2alls</span><span class="spacer"></span><small>'+(preview?'本地预览':'更改自动保存')+'</small>';
   rail.innerHTML=`<div class="eyebrow">统一设置</div><div class="settings-nav">${sections.map(([id,key,title])=>
     `<button data-anchor="${id}">${icon(key,18)}${title}</button>`).join('')}</div>`;
@@ -155,6 +157,7 @@ export function settingsView(ctx) {
       ${row('本地目录','<div class="inline">'+button('data','数据目录','folder')+button('logs','日志目录','folder')+'</div>')}
     `)}
     ${section(5,`
+      ${row('运行权限',ctx.elevated?'':button('relaunch-admin','以管理员身份重启'),privilege)}
       ${row('在线更新 · v'+esc(appVer),'<div class="inline update-actions">'+button('check-update','检查更新','refresh')+'<button id="apply-update" class="primary" hidden>立即更新并重启</button>'+button('open-release','发布页')+'</div>','<span id="update-status">点击检查是否有新版本</span>')}
       <div id="update-progress" hidden><i></i></div>
       <pre id="update-notes" hidden></pre>
@@ -280,6 +283,17 @@ export function settingsView(ctx) {
   $('#open-recent-peek').onclick=()=>preview?ctx.toast('预览模式不弹出独立快览'):rpc('openQuickPeekRecent').catch(e=>ctx.toast(e.message));
   bindSearchSettings(ctx,signal);
   bindUpdateSettings(ctx,signal);
+  const admin=$('#relaunch-admin');
+  if(admin) admin.onclick=async()=>{
+    if(preview) return ctx.toast('预览模式不执行提权重启');
+    admin.disabled=true;
+    try{
+      if(!await ctx.flush()) return;
+      const result=await rpc('relaunchAsAdmin');
+      if(!result || !result.Ok) ctx.toast((result && result.ErrorMessage)||'以管理员身份重启失败');
+    }catch(err){ ctx.toast(err.message); }
+    finally{ admin.disabled=false; }
+  };
   $('#scan').onclick=()=>ctx.geek();
   $('#bak').onclick=async()=>{ const path=await rpc('pickFile',{kind:'bak'});if(path) await ctx.geek(path); };
   $('#ink').onclick=()=>rightInk(ctx);

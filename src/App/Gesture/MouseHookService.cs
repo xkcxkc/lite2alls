@@ -18,7 +18,7 @@ namespace Lite2alls.App
     {
         private const int WM_MOUSEMOVE = 0x0200, WM_RBUTTONDOWN = 0x0204, WM_RBUTTONUP = 0x0205;
         private const int Arm = 0x8010, Click = 0x8011, Reset = 0x8012, Stop = 0x8013,
-            Reinstall = 0x8014, Recheck = 0x8015, Paint = 0x8020, Finish = 0x8021, Fault = 0x8022;
+            Reinstall = 0x8014, Paint = 0x8020, Finish = 0x8021, Fault = 0x8022;
 
         // 两个仅接收消息的窗口分别属于钩子线程和主线程，消息不携带外部指针。
         private sealed class Mailbox : NativeWindow, IDisposable
@@ -72,6 +72,8 @@ namespace Lite2alls.App
             internal readonly ConcurrentQueue<Point> Pending = new ConcurrentQueue<Point>();
             internal readonly List<PointF> Path = new List<PointF>();
             internal IntPtr Window;
+            internal IntPtr ForegroundAtStart;
+            internal bool IsDesktop;
             internal int StartTime, Epoch;
             internal string App;
             internal Options Config;
@@ -110,6 +112,7 @@ namespace Lite2alls.App
         private readonly Win32Interop.LowLevelMouseProc mouseCallback;
         private readonly Win32Interop.ForegroundProc focusCallback;
         private readonly StringBuilder className = new StringBuilder(128);
+        private readonly Dictionary<int, string> pidNames = new Dictionary<int, string>();
         private Thread thread;
         private volatile Mailbox input;
         private volatile Options options;
@@ -192,6 +195,8 @@ namespace Lite2alls.App
                     int observed = eventCount;
                     Point pointer = Cursor.Position;
                     watchdog.Tick += delegate {
+                        pidNames.Clear();
+                        processName = null;
                         // 系统静默撤销钩子后句柄仍可能非零。光标移动却无回调时才重装。
                         Point now = Cursor.Position;
                         if (hook == IntPtr.Zero || (eventCount == observed && now != pointer)) Install();
@@ -223,6 +228,8 @@ namespace Lite2alls.App
                 hook = IntPtr.Zero;
                 current = null;
                 clicks.Clear();
+                pidNames.Clear();
+                processName = null;
                 if (!disposed) ui.Post(Paint);
             }
         }
@@ -267,54 +274,87 @@ namespace Lite2alls.App
             if (target == IntPtr.Zero) return;
             int pid;
             Win32Interop.GetWindowThreadProcessId(target, out pid);
-            // 仅查询前台进程，避免枚举系统进程时阻塞钩子线程消息泵。
-            IntPtr process = Win32Interop.OpenProcess(0x1000, false, pid);
-            if (process == IntPtr.Zero) return;
-            try
-            {
-                var path = new StringBuilder(1024);
-                int length = path.Capacity;
-                if (Win32Interop.QueryFullProcessImageName(process, 0, path, ref length))
-                {
-                    string fullName = path.ToString();
-                    processName = fullName.Substring(fullName.LastIndexOf('\\') + 1);
-                }
-            }
-            finally { Win32Interop.CloseHandle(process); }
+            // 提前缓存常用的前台进程，按下时仍按鼠标命中的窗口取进程。
+            processName = ResolveProcessName(pid);
         }
 
-        private bool PassThrough(Point point, Options config)
+        private string ResolveProcessName(int pid)
         {
+            if (pid <= 0) return "";
+            string name;
+            if (pidNames.TryGetValue(pid, out name)) return name;
+            IntPtr process = Win32Interop.OpenProcess(0x1000, false, pid);
+            if (process == IntPtr.Zero)
+                name = Win32Interop.LookupProcessNameBySnapshot(pid);
+            else
+            {
+                try
+                {
+                    var path = new StringBuilder(1024);
+                    int length = path.Capacity;
+                    if (!Win32Interop.QueryFullProcessImageName(process, 0, path, ref length)) return "";
+                    string fullName = path.ToString();
+                    name = fullName.Substring(fullName.LastIndexOf('\\') + 1);
+                }
+                finally { Win32Interop.CloseHandle(process); }
+            }
+            if (name.Length > 0)
+            {
+                if (pidNames.Count >= 128) pidNames.Clear();
+                pidNames[pid] = name;
+            }
+            return name;
+        }
+
+        private bool PassThrough(Point point, Options config, out IntPtr targetWindow, out IntPtr fgAtStart,
+            out string targetProcess, out bool isDesktop)
+        {
+            targetWindow = fgAtStart = IntPtr.Zero;
+            targetProcess = "";
+            isDesktop = false;
             if (paused || !config.Enabled || Win32Interop.GetAsyncKeyState(1) < 0) return true;
-            if (foreground == IntPtr.Zero || processName == null || foreground != Win32Interop.GetForegroundWindow())
-            {
-                Signal(Recheck);
-                return true;
-            }
-            if (config.Excluded.Contains(processName)) return true;
-            IntPtr root = Win32Interop.GetAncestor(Win32Interop.WindowFromPoint(point), 2);
+            IntPtr hit = Win32Interop.WindowFromPoint(point);
+            IntPtr root = hit != IntPtr.Zero ? Win32Interop.GetAncestor(hit, 2) : IntPtr.Zero;
+            if (root == IntPtr.Zero) return true;
             int pid;
-            if (root == IntPtr.Zero || Win32Interop.GetWindowThreadProcessId(root, out pid) == 0 || pid == ownId)
-                return true;
-            IntPtr searchHwnd = app.Search != null ? app.Search.NativeHandle : IntPtr.Zero;
-            if (root != foreground && (searchHwnd == IntPtr.Zero || foreground != searchHwnd)) return true;
+            Win32Interop.GetWindowThreadProcessId(root, out pid);
+            if (pid == 0 || pid == ownId) return true;
             if (Win32Interop.GetClassName(root, className, className.Capacity) == 0) return true;
-            switch (className.ToString())
+            string cls = className.ToString();
+            if (FullScreenPolicy.IsSystemIgnoredClass(cls)) return true;
+
+            // 右键按下时前台事件可能还在队列中，直接记录此刻的焦点。
+            IntPtr fg = Win32Interop.GetForegroundWindow();
+            if (fg != foreground)
             {
-                case "Shell_TrayWnd":
-                case "Shell_SecondaryTrayWnd":
-                case "NotifyIconOverflowWindow":
-                case "TopLevelWindowForOverflowXamlIsland":
-                case "#32768": return true;
+                foreground = fg;
+                processName = null;
             }
-            if (!config.IgnoreFullScreen || config.FullScreenAllowed.Contains(processName)) return false;
-            Win32Interop.WindowBounds rect;
-            var info = new Win32Interop.MonitorData { Size = 40 };
-            if (!Win32Interop.GetWindowRect(foreground, out rect) ||
-                !Win32Interop.GetMonitorInfo(Win32Interop.MonitorFromWindow(foreground, 2), ref info))
-                return true;
-            return rect.Left <= info.Bounds.Left && rect.Top <= info.Bounds.Top &&
-                rect.Right >= info.Bounds.Right && rect.Bottom >= info.Bounds.Bottom;
+            string proc = ResolveProcessName(pid);
+            if (proc.Length > 0 && config.Excluded.Contains(proc)) return true;
+            bool isDesk = FullScreenPolicy.IsDesktopClass(cls) || root == Win32Interop.GetDesktopWindow() ||
+                root == Win32Interop.GetShellWindow();
+            bool allowedFs = proc.Length > 0 && config.FullScreenAllowed.Contains(proc);
+            if (config.IgnoreFullScreen && !isDesk && !allowedFs)
+            {
+                Win32Interop.WindowBounds rect;
+                bool hasBounds = Win32Interop.DwmGetWindowAttribute(root, Win32Interop.DWMWA_EXTENDED_FRAME_BOUNDS,
+                    out rect, Marshal.SizeOf(typeof(Win32Interop.WindowBounds))) == 0 ||
+                    Win32Interop.GetWindowRect(root, out rect);
+                var info = new Win32Interop.MonitorData { Size = Marshal.SizeOf(typeof(Win32Interop.MonitorData)) };
+                if (hasBounds && Win32Interop.GetMonitorInfo(Win32Interop.MonitorFromWindow(root, 2), ref info))
+                {
+                    uint style = unchecked((uint)Win32Interop.GetWindowLong(root, Win32Interop.GWL_STYLE));
+                    if (FullScreenPolicy.IsFullScreenWindow(cls, style, rect.Left, rect.Top, rect.Right, rect.Bottom,
+                        info.Bounds.Left, info.Bounds.Top, info.Bounds.Right, info.Bounds.Bottom,
+                        isDesk, config.IgnoreFullScreen, allowedFs)) return true;
+                }
+            }
+            targetWindow = root;
+            fgAtStart = fg;
+            targetProcess = proc;
+            isDesktop = isDesk;
+            return false;
         }
 
         private IntPtr Hook(int code, IntPtr message, IntPtr data)
@@ -351,9 +391,14 @@ namespace Lite2alls.App
                 if (stroke != null) Cancel();
                 suppressUp = false;
                 Options config = options;
-                if (PassThrough(p, config)) return false;
+                IntPtr targetWindow, fgAtStart;
+                string targetProcess;
+                bool isDesktop;
+                if (PassThrough(p, config, out targetWindow, out fgAtStart, out targetProcess, out isDesktop))
+                    return false;
                 current = new Stroke {
-                    Window = foreground, App = processName, Epoch = epoch, Config = config,
+                    Window = targetWindow, ForegroundAtStart = fgAtStart, App = targetProcess, IsDesktop = isDesktop,
+                    Epoch = epoch, Config = config,
                     Origin = p, Last = p, StartTime = time
                 };
                 if (input.Post(Arm)) return true;
@@ -409,7 +454,7 @@ namespace Lite2alls.App
                     while (clicks.Count > 0)
                     {
                         Stroke click = clicks.Dequeue();
-                        if (click.Window != Win32Interop.GetForegroundWindow() || click.Epoch != epoch) continue;
+                        if (click.ForegroundAtStart != Win32Interop.GetForegroundWindow() || click.Epoch != epoch) continue;
                         Win32Interop.mouse_event(8, 0, 0, 0, UIntPtr.Zero);
                         Win32Interop.mouse_event(16, 0, 0, 0, UIntPtr.Zero);
                     }
@@ -427,7 +472,6 @@ namespace Lite2alls.App
                     RefreshForeground();
                     Install();
                     break;
-                case Recheck: RefreshForeground(); break;
             }
         }
 
@@ -443,7 +487,7 @@ namespace Lite2alls.App
                 hold.Start();
                 return;
             }
-            if (stroke.Window != Win32Interop.GetForegroundWindow()) { Cancel(); return; }
+            if (stroke.ForegroundAtStart != Win32Interop.GetForegroundWindow()) { Cancel(); return; }
             // 长按只补发按下，真实抬起将沿系统原有路径自然放行。
             current = null;
             Win32Interop.mouse_event(8, 0, 0, 0, UIntPtr.Zero);
@@ -492,7 +536,7 @@ namespace Lite2alls.App
         private bool IsCurrentTarget(Stroke stroke)
         {
             return !disposed && !paused && stroke.Config == options && options.Enabled &&
-                stroke.Epoch == epoch && stroke.Window == Win32Interop.GetForegroundWindow();
+                stroke.Epoch == epoch && stroke.ForegroundAtStart == Win32Interop.GetForegroundWindow();
         }
 
         private void UpdateFrame()
@@ -529,7 +573,7 @@ namespace Lite2alls.App
         private void Execute(GestureRule rule, Stroke stroke)
         {
             IntPtr searchHwnd = app.Search != null ? app.Search.NativeHandle : IntPtr.Zero;
-            if (searchHwnd != IntPtr.Zero && stroke.Window == searchHwnd &&
+            if (searchHwnd != IntPtr.Zero && stroke.ForegroundAtStart == searchHwnd &&
                 rule.ActionType != GestureActionType.ToggleLauncher &&
                 rule.ActionType != GestureActionType.ToggleQuickSearch &&
                 rule.ActionType != GestureActionType.OpenSettings)
@@ -568,6 +612,12 @@ namespace Lite2alls.App
                     foreach (byte key in keys)
                         if (Win32Interop.GetAsyncKeyState(key) >= 0 && !pressed.Contains(key)) pressed.Add(key);
                     if (!IsCurrentTarget(stroke)) return;
+                    if (!stroke.IsDesktop && stroke.Window != IntPtr.Zero && stroke.Window != Win32Interop.GetForegroundWindow())
+                    {
+                        Win32Interop.SetForegroundWindow(stroke.Window);
+                        if (stroke.Window != Win32Interop.GetForegroundWindow()) return;
+                    }
+                    if (disposed || paused || stroke.Config != options || !options.Enabled) return;
                     int sent = 0;
                     try
                     {

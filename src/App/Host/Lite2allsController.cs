@@ -265,6 +265,28 @@ namespace Lite2alls.App
             return result;
         }
 
+        internal async Task<LaunchResult> RelaunchAsAdminAsync(LauncherHostForm owner)
+        {
+            if (Preview) return new LaunchResult { ErrorMessage = "预览模式禁止以管理员身份重启" };
+            if (Win32Interop.IsCurrentProcessElevated()) return new LaunchResult { Ok = true };
+            var entry = new AppEntry
+            {
+                TargetPath = Application.ExecutablePath,
+                Arguments = "--relaunch",
+                RunAsAdmin = true
+            };
+            IntPtr ownerHwnd = owner.Visible && owner.IsHandleCreated ? owner.Handle : IntPtr.Zero;
+            LaunchResult result = await AppLauncher.LaunchAsync(entry, ownerHwnd, owner.BeginShellLaunch, owner.EndShellLaunch);
+            if (result.Ok)
+            {
+                // 等待 WebView 收到本次调用的回复，再释放旧实例。
+                var timer = new Timer { Interval = 120 };
+                timer.Tick += delegate { timer.Dispose(); Quit(); };
+                timer.Start();
+            }
+            return result;
+        }
+
         private void FinishLaunch(AppEntry app, LaunchResult result, LauncherHostForm owner)
         {
             if (result.Ok)
