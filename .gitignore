@@ -1,5 +1,15 @@
-*.bak
+# Build outputs & local test binaries
+dist/
+tests/*.exe
+*.pdb
 *.log
 *.tmp
+
+# Generated verification screenshots
+src/App/preview/
+
+# IDE / OS files
+.vs/
+.vscode/
 Thumbs.db
-.DS_Store
+Desktop.ini

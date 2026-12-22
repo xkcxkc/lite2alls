@@ -1,0 +1,59 @@
+#scrim,#drawer { position:absolute; inset:0; z-index:3; transition:opacity .26s var(--ease),transform .3s var(--ease); opacity:0; pointer-events:none }
+#scrim { background:#0a17352e; backdrop-filter:blur(3px) }
+#drawer {
+  inset:8px 8px 8px auto; width:min(402px,calc(100% - 16px)); display:flex; flex-direction:column;
+  border-radius:21px; overflow:hidden; background:linear-gradient(145deg,var(--layer),transparent 52%),rgb(var(--base)/.86);
+  box-shadow:var(--depth),var(--float); backdrop-filter:blur(32px) saturate(165%); transform:translateX(106%);
+}
+.settingsOpen #drawer,.settingsOpen #scrim { opacity:1; pointer-events:auto; transform:none }
+.drawerTitle,.setting,.slider,.footer { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.drawerTitle { padding:14px 16px 12px 22px; border-bottom:1px solid var(--hair) }
+.drawerTitle h2 { font-size:18px; font-weight:630; flex:1 }
+.drawerTitle button { background:var(--layer); box-shadow:var(--depth) }
+.settingsBody { overflow:auto; padding:0 22px 20px; scrollbar-gutter:stable; font-size:13px }
+.settingsBody h3 { margin:16px 0 6px; font-size:12px; font-weight:600; color:var(--accent); letter-spacing:.04em }
+.settingsBody h3:not(:first-child) { border-top:1px solid var(--hair); padding-top:16px }
+.setting { min-height:36px; gap:4px }
+.setting .segment button,.presets button { padding:0 9px; font-size:12px }
+.presets { display:flex; margin:6px 0 }
+.presets button { flex:1; padding:0 4px }
+.switch {
+  appearance:none; position:relative; width:36px; height:21px; background:rgb(var(--contrast)/.22);
+  border-radius:20px; transition:background var(--quick); margin:0; cursor:pointer; box-shadow:inset 0 1px 2px #00112318;
+}
+.switch::before { content:""; position:absolute; top:2px; left:2px; width:17px; height:17px; background:white; border-radius:50%; box-shadow:0 1px 4px #00112345; transition:transform .24s var(--spring) }
+.switch:checked { background:#0878ee }
+.switch:checked::before { transform:translateX(15px) }
+.switch:disabled { opacity:.55; cursor:default }
+.record { background:var(--layer); border:1px solid var(--hair); border-radius:9px; padding:5px 10px; text-align:center; font-size:12px; width:56%; cursor:pointer }
+.record:focus { outline:2px solid var(--highlight); background:var(--lift); color:var(--accent) }
+.materials { display:flex; gap:12px; margin:12px 0 }
+.materials button {
+  position:relative; flex:1; height:88px; flex-direction:column; gap:3px; padding:5px;
+  border-radius:15px; background:var(--layer); box-shadow:inset 0 0 0 1px var(--hair); font-size:12px;
+}
+.materials button[aria-pressed=true] { box-shadow:inset 0 0 0 2px var(--highlight); background:var(--lift); color:var(--accent) }
+.swatch {
+  display:grid; place-items:center; width:100%; flex:1; border-radius:11px; overflow:hidden;
+  background:radial-gradient(ellipse 50% 100% at 10% -10%,#b9f7ff,transparent),linear-gradient(134deg,#1999fa,#7b74fa 52%,#df98df 70%,#ffc292);
+}
+.swatch .icon { width:58px; height:34px; padding:6px; border-radius:16px; color:white; background:#ffffff35;
+  box-shadow:inset 0 1px 2px white,inset 0 -1px 4px #ffffffba,0 4px 9px #21246840; backdrop-filter:blur(2px) saturate(160%) }
+.materials button:last-child .swatch .icon { backdrop-filter:blur(14px); background:#ebf1ffaa; box-shadow:0 3px 9px #6556bb42; color:#434f83 }
+.slider { width:64%; gap:10px }
+.slider input {
+  appearance:none; flex:1; min-width:0; margin:0; height:5px; border-radius:8px; cursor:pointer;
+  background:linear-gradient(to right,#0878ee var(--fill),var(--hair) var(--fill));
+}
+.slider input::-webkit-slider-thumb { appearance:none; height:16px; width:16px; border-radius:10px; background:white; box-shadow:0 1px 5px #0a17354a }
+.slider output { font-variant-numeric:tabular-nums; text-align:right; min-width:44px; font-size:12px; color:var(--secondary) }
+.settingsBody p { font-size:12px }
+.footer { margin:18px 0 }
+.footer button { background:var(--lift); box-shadow:var(--depth) }
+.danger { color:var(--danger) }
+.version { text-align:center; color:var(--secondary) }
+@media(max-width:450px) {
+  .setting { flex-wrap:wrap }
+  .settingsBody { padding-inline:12px }
+  .presets { overflow-x:auto }
+}

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lite2alls · 快览</title>
+  <link rel="stylesheet" href="./styles/tokens.css">
+  <link rel="stylesheet" href="./peek/styles/shell.css">
+  <link rel="stylesheet" href="./peek/styles/views.css">
+  <link rel="stylesheet" href="./peek/styles/settings.css">
+  <script type="module" src="./peek/js/main.js"></script>
+</head>
+<body>
+  <canvas id="glass" aria-hidden="true"></canvas>
+  <main id="window">
+    <header id="bar">
+      <div id="identity"></div>
+      <div id="tools"></div>
+      <nav id="actions" aria-label="窗口操作"></nav>
+    </header>
+    <section id="stage" aria-label="文件预览"></section>
+    <div id="scrim"></div>
+    <aside id="drawer" aria-label="设置" inert></aside>
+    <output id="toast" role="status"></output>
+  </main>
+</body>
+</html>

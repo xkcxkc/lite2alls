@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN" data-tone="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Lite2alls</title>
+  <link rel="stylesheet" href="./styles/tokens.css">
+  <link rel="stylesheet" href="./styles/app.css">
+  <script type="module" src="./js/app.js"></script>
+</head>
+<body>
+  <canvas id="glass-canvas" aria-hidden="true"></canvas>
+  <div id="shell">
+    <aside>
+      <header class="brand drag">Lite2alls <span>桌面工具箱</span></header>
+      <section id="rail"></section>
+      <nav aria-label="工作区"><i class="pill"></i></nav>
+    </aside>
+    <main>
+      <header id="toolbar" class="drag"></header>
+      <section id="content"></section>
+    </main>
+    <div id="dropzone" hidden></div>
+  </div>
+  <div id="tooltip" role="tooltip" hidden></div>
+  <div id="menu" role="menu" hidden></div>
+  <dialog></dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

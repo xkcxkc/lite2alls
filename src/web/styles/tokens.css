@@ -1,0 +1,50 @@
+:root {
+  color-scheme: light;
+  --font: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --ink:#101824;
+  --muted:#303b4d;
+  --accent:#004493;
+  --solid:#0963cc;
+  --danger:#a11a29;
+  --base:241 247 255;
+  --glass:255 255 255;
+  --contrast:24 45 78;
+  --rail:rgb(224 234 247 / .27);
+  --layer:rgb(var(--glass) / .27);
+  --lift:rgb(var(--glass) / .58);
+  --pill:rgb(var(--glass) / .74);
+  --hair:rgb(var(--contrast) / .11);
+  --shine:rgb(255 255 255 / .84);
+  --shadow:0 1px 2px #19376812,0 4px 14px #1937680c;
+  --depth:inset 0 1px var(--shine),inset 0 0 0 1px #ffffff21,var(--shadow);
+  --float:0 18px 52px #0b19362b,0 3px 10px #0718371c;
+  --r:12px;
+  --radius:24px;
+  --bleed:0px;
+  --blur:16px;
+  --tint:.7;
+  --gap:12px;
+  --rail-width:188px;
+  --ease:cubic-bezier(.22,.78,.22,1);
+  --spring:cubic-bezier(.21,1.37,.35,1);
+  --quick:180ms var(--ease);
+}
+:root[data-tone=dark] {
+  color-scheme:dark;
+  --ink:#fbfcff;
+  --muted:#edf2fc;
+  --accent:#c0e2ff;
+  --solid:#0862c9;
+  --danger:#ffd0d2;
+  --base:22 30 46;
+  --glass:120 147 192;
+  --contrast:221 233 255;
+  --rail:rgb(8 14 25 / .23);
+  --layer:rgb(var(--glass) / .09);
+  --lift:rgb(var(--glass) / .16);
+  --pill:rgb(101 134 182 / .32);
+  --hair:rgb(214 228 255 / .115);
+  --shine:rgb(255 255 255 / .24);
+  --shadow:0 1px 2px #0001,0 4px 12px #0002;
+  --float:0 16px 54px #0309196b,0 3px 10px #0003;
+}

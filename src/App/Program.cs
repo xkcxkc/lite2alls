@@ -1,0 +1,281 @@
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Web.WebView2.Core;
+using Lite2alls.Core;
+using Map = System.Collections.Generic.Dictionary<string, object>;
+
+namespace Lite2alls.App
+{
+    internal static class Program
+    {
+        [STAThread]
+        private static int Main(string[] args)
+        {
+            if (args.Length == 0) args = new[] { "--show" };
+            string mode = args[0];
+            bool isolated = mode == "--test" || mode == "--screenshot";
+            try
+            {
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                if (isolated)
+                {
+                    Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true });
+                    var temp = new AppPaths(Path.Combine(Path.GetTempPath(), "Lite2alls-" + Guid.NewGuid().ToString("N")));
+                    temp.EnsureDirectories();
+                    try
+                    {
+                        if (mode == "--test") { Test(temp); return 0; }
+                        if (args.Length != 2) throw new ArgumentException("--screenshot <outputDir>");
+                        return Screenshots(temp, Path.GetFullPath(args[1]));
+                    }
+                    finally { Clean(temp); }
+                }
+
+                if (!SingleInstanceIpc.ValidArgs(args)) return 2;
+                if (args[0] == "--preview") args[1] = Path.GetFullPath(args[1]);
+                using (var ipc = new SingleInstanceIpc())
+                {
+                    if (!ipc.IsPrimary) return ipc.Send(args) ? 0 : 1;
+                    if (mode == "--exit") return 0;
+                    using (var app = new Lite2allsController(new AppPaths(), null))
+                    {
+                        Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
+                        {
+                            app.Report(e.Exception.ToString());
+                        };
+                        var hwnd = app.Launcher.Handle;
+                        ipc.Start(cmd => app.Launcher.BeginInvoke((Action)(() => app.DispatchCommand(cmd))));
+                        app.Launcher.BeginInvoke((Action)(() => app.Start(args)));
+                        Application.Run();
+                    }
+                }
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                if (isolated) Console.WriteLine("FAIL " + ex);
+                else
+                {
+                    try { new RollingLogger(new AppPaths()).Write(ex.ToString()); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+                return 1;
+            }
+            finally { OfficePreviewHost.Cleanup(); }
+        }
+
+        private static void Clean(AppPaths paths)
+        {
+            for (int i = 0; i < 40; ++i)
+            {
+                try { Directory.Delete(paths.Root, true); return; }
+                catch (DirectoryNotFoundException) { return; }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                System.Threading.Thread.Sleep(100);
+            }
+        }
+
+        private static void Check(bool passed, string label)
+        {
+            if (!passed) throw new InvalidOperationException(label);
+            Console.WriteLine("PASS " + label);
+        }
+
+        private static void Test(AppPaths paths)
+        {
+            var state = DefaultStateFactory.CreateDefault();
+            var match = DtwRecognizer.Match(new[] { new Point(100, 0), new Point(50, 0), Point.Empty }, "*", state.Gesture);
+            Check(match != null && match.ActionType == GestureActionType.ToggleLauncher, "Core DTW LEFT");
+            Check(ShortcutParser.ValidateAction(GestureActionType.QuickPeekSelected, null, "*"), "QuickPeekSelected gesture action");
+            Check(FileTypeClassifier.Classify("demo.html").Kind == PreviewKind.Html, "HTML classification");
+
+            var store = new AtomicConfigStore(paths);
+            store.Save(state);
+            state.Glass.WindowWidth = 912;
+            state.Peek.TriggerHotkey = "Ctrl+Space";
+            store.Save(state);
+            var loaded = store.Load();
+            Check(loaded.Glass.WindowWidth == 912 && loaded.Peek.TriggerHotkey == "Ctrl+Space", "Unified AtomicConfigStore round-trip");
+
+            string sampleDir = Path.Combine(paths.Root, "samples");
+            ScreenshotSamples.Create(sampleDir);
+            Check(Directory.Exists(Path.Combine(sampleDir, "Gallery")), "ScreenshotSamples gallery");
+
+            using (var capture = new BackdropCapture())
+            {
+                byte[] screen = new byte[4 * 2 * 4];
+                screen[2] = 255; screen[3] = 255;
+                screen[2 * 4 + 1] = 255; screen[2 * 4 + 3] = 255;
+                capture.SetSyntheticScreen(screen, new Rectangle(0, 0, 4, 2));
+                BackdropSnapshot snap = capture.SliceRegion(new Rectangle(2, 0, 2, 1));
+                Check(snap != null && snap.BmpBytes[55] == 255 && snap.Width == 2, "BackdropCapture SliceRegion");
+                capture.ClearScreenSnapshot();
+                Check(!capture.HasScreenSnapshot, "BackdropCapture ClearScreenSnapshot");
+            }
+
+            var streamer = new RangeFileStreamer();
+            string htmlFile = Path.Combine(sampleDir, "demo.html");
+            string tok = streamer.Issue(htmlFile);
+            RangeResponse r206 = streamer.Read(tok, "bytes=0-15");
+            Check(r206 != null && r206.Status == 206 && r206.Data.Length == 16, "RangeFileStreamer 206");
+
+            string suffix = ".test." + Guid.NewGuid().ToString("N");
+            using (var server = new SingleInstanceIpc(suffix))
+            using (var client = new SingleInstanceIpc(suffix))
+            using (var sig = new System.Threading.AutoResetEvent(false))
+            {
+                string[] received = null;
+                server.Start(c => { received = c; sig.Set(); });
+                bool ok = server.IsPrimary && !client.IsPrimary &&
+                    client.Send(new[] { "--preview", htmlFile }) && sig.WaitOne(3000) &&
+                    received != null && received.Length == 2 && received[0] == "--preview" && received[1] == htmlFile;
+                Check(ok, "SingleInstanceIpc string[] --preview");
+            }
+
+            var cache = new IconCacheStore(paths);
+            byte[] icon = new ShellIconExtractor(cache).ExtractBestIconPng(@"C:\Windows\notepad.exe");
+            Check(IconCacheStore.IsPng(icon), "ShellIconExtractor PNG");
+
+            using (var hud = GestureHudWindow.RenderToBitmap("快览选中文件", "Lite2alls · RIGHT", true, "#F59E42", 18))
+                Check(hud.Width > hud.Height && hud.GetPixel(0, 0).A == 0 && hud.GetPixel(hud.Width / 2, hud.Height / 2).A > 150,
+                    "Liquid Glass HUD " + hud.Width + "x" + hud.Height);
+
+            string version = CoreWebView2Environment.GetAvailableBrowserVersionString();
+            Check(!string.IsNullOrEmpty(version), "WebView2 Runtime " + version);
+        }
+
+        private static void SaveHud(string output)
+        {
+            using (var hud = GestureHudWindow.RenderToBitmap("唤起启动台", "LEFT · Lite2alls", true, "#F59E42", 18))
+            using (var bg = new Bitmap(Math.Max(520, hud.Width + 120), Math.Max(180, hud.Height + 80), PixelFormat.Format32bppArgb))
+            using (Graphics g = Graphics.FromImage(bg))
+            {
+                using (var brush = new System.Drawing.Drawing2D.LinearGradientBrush(
+                    new Point(0, 0), new Point(bg.Width, bg.Height),
+                    Color.FromArgb(196, 222, 250), Color.FromArgb(248, 214, 214)))
+                    g.FillRectangle(brush, 0, 0, bg.Width, bg.Height);
+                g.DrawImageUnscaled(hud, (bg.Width - hud.Width) / 2, (bg.Height - hud.Height) / 2);
+                bg.Save(Path.Combine(output, "08_gesture_hud.png"), ImageFormat.Png);
+            }
+        }
+
+        private static AppState PreviewState(AppPaths paths)
+        {
+            var state = DefaultStateFactory.CreateDefault();
+            state.Gesture.Rules.Insert(0, new GestureRule
+            {
+                App = "*",
+                Sign = "R",
+                Name = "快览选中文件",
+                ActionType = GestureActionType.QuickPeekSelected
+            });
+            var cache = new IconCacheStore(paths);
+            if (File.Exists(WebBridgeHandler.GeekData))
+            {
+                state.Launcher.Categories.Clear();
+                GeekDeskNrbfReader.ImportIntoState(WebBridgeHandler.GeekData, state, cache, false);
+            }
+            if (!state.Launcher.Categories.Any(c => c.Items.Count > 0))
+            {
+                state = DefaultStateFactory.CreateDefault();
+                var extractor = new ShellIconExtractor(cache);
+                string[] names = { "记事本", "计算器", "画图", "命令提示符", "任务管理器", "截图工具", "放大镜", "远程桌面" };
+                string[] files = { "notepad", "calc", "mspaint", "cmd", "taskmgr", "SnippingTool", "magnify", "mstsc" };
+                for (int i = 0; i < names.Length; ++i)
+                {
+                    string file = Path.Combine(Environment.SystemDirectory, files[i] + ".exe");
+                    byte[] png = extractor.ExtractBestIconPng(file);
+                    state.Launcher.Categories[0].Items.Add(new AppEntry
+                    {
+                        Name = names[i], TargetPath = file, IconHash = png == null ? null : cache.SavePng(png)
+                    });
+                }
+            }
+            state.Launcher.LastCategoryId = state.Launcher.Categories.OrderByDescending(c => c.Items.Count).First().Id;
+            return state;
+        }
+
+        private static int Screenshots(AppPaths temp, string output)
+        {
+            Directory.CreateDirectory(output);
+            SaveHud(output);
+            Console.WriteLine("PASS 08_gesture_hud.png");
+            string samples = Path.Combine(temp.Root, "samples");
+            ScreenshotSamples.Create(samples);
+            int code = 1;
+            using (var app = new Lite2allsController(temp, PreviewState(temp)))
+            {
+                var hwnd = app.Launcher.Handle;
+                app.Launcher.BeginInvoke((Action)(async delegate
+                {
+                    try
+                    {
+                        ScreenshotSamples.PopulateSyntheticBackdrop(app.Launcher.ScreenBackdrop, new Rectangle(0, 0, 2560, 1440));
+                        app.Launcher.ShowView("launcher");
+                        Task launcherShots = CaptureLauncherViews(app.Launcher, output);
+                        if (await Task.WhenAny(launcherShots, Task.Delay(60000)) != launcherShots)
+                            throw new TimeoutException("Launcher 截图超时");
+                        await launcherShots;
+                        app.Launcher.Hide();
+
+                        Task peekShots = app.Peek.CaptureScreenshotsAsync(samples, output);
+                        if (await Task.WhenAny(peekShots, Task.Delay(60000)) != peekShots)
+                            throw new TimeoutException("Peek 截图超时");
+                        await peekShots;
+                        code = 0;
+                    }
+                    catch (Exception ex) { Console.WriteLine("FAIL " + ex); }
+                    finally { app.Quit(); }
+                }));
+                Application.Run();
+            }
+            return code;
+        }
+
+        private static async Task CaptureLauncherViews(LauncherHostForm host, string output)
+        {
+            const string ready = "window.__lite2allsReady === true && typeof window.__lite2allsSetView === 'function'";
+            for (int i = 0; ; ++i)
+            {
+                if (i >= 300) throw new TimeoutException("等待 window.__lite2allsReady 超时 " + host.BrowserFailure);
+                await Task.Delay(100);
+                if (host.Browser != null && await host.Browser.ExecuteScriptAsync(ready) == "true") break;
+            }
+            string[] files = { "01_launcher_liquid", "02_launcher_frosted", "03_gesture_studio", "04_settings_unified" };
+            for (int i = 0; i < files.Length; ++i)
+            {
+                var req = new
+                {
+                    view = i == 3 ? "settings" : i == 2 ? "gestures" : "launcher",
+                    material = i == 1 ? "frosted" : "liquid",
+                    anchor = i == 3 ? "quickpeek" : ""
+                };
+                string js = "window.__l2aPaint=0; Promise.resolve(window.__lite2allsSetView(" +
+                    host.Json.Serialize(req) + ")).then(()=>document.fonts.ready).then(()=>" +
+                    "requestAnimationFrame(()=>requestAnimationFrame(()=>window.__l2aPaint=1))).catch(()=>window.__l2aPaint=-1);true";
+                var browser = host.Browser;
+                if (await browser.ExecuteScriptAsync(js) != "true") throw new InvalidOperationException("视图切换失败");
+                for (int n = 0; ; ++n)
+                {
+                    await Task.Delay(50);
+                    string painted = await browser.ExecuteScriptAsync("window.__l2aPaint");
+                    if (painted == "1") break;
+                    if (painted == "-1" || n >= 100) throw new InvalidOperationException("视图渲染失败 " + files[i]);
+                }
+                await Task.Delay(350);
+                using (var stream = new FileStream(Path.Combine(output, files[i] + ".png"), FileMode.Create, FileAccess.Write, FileShare.None))
+                    await browser.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, stream);
+                Console.WriteLine("PASS " + files[i] + ".png");
+            }
+        }
+    }
+}
