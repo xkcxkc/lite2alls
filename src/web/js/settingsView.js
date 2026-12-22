@@ -59,7 +59,7 @@ const sections=[
   ['quickpeek','search','文件快览'],
   ['quicksearch','search','全局快速搜索'],
   ['migration','import','数据导入与迁移'],
-  ['system','system','系统与稳定性']
+  ['system','system','系统与更新']
 ];
 const button=(id,label,key)=>`<button id="${id}">${key?icon(key,15):''}${label}</button>`;
 const row=(name,control,detail='')=>`<div class="setting"><div>${name}${detail?`<small>${detail}</small>`:''}</div>${control}</div>`;
@@ -69,6 +69,8 @@ const section=(index,body)=>`<section id="${sections[index][0]}"><h2>${sections[
 export function settingsView(ctx) {
   const {rail,toolbar,content,$,state,signal}=ctx;
   const {Gesture:g,Glass:glass,Peek:peek,Search:search}=state;
+  const update=state.Update||{AutoCheck:true,MirrorPrefix:''};
+  const appVer=ctx.version||'1.2.0';
   toolbar.innerHTML='<h1>偏好设置</h1><span class="subtitle">Lite2alls</span><span class="spacer"></span><small>'+(preview?'本地预览':'更改自动保存')+'</small>';
   rail.innerHTML=`<div class="eyebrow">统一设置</div><div class="settings-nav">${sections.map(([id,key,title])=>
     `<button data-anchor="${id}">${icon(key,18)}${title}</button>`).join('')}</div>`;
@@ -150,11 +152,16 @@ export function settingsView(ctx) {
       ${row('本地目录','<div class="inline">'+button('data','数据目录','folder')+button('logs','日志目录','folder')+'</div>')}
     `)}
     ${section(5,`
+      ${row('在线更新 · v'+esc(appVer),'<div class="inline update-actions">'+button('check-update','检查更新','refresh')+'<button id="apply-update" class="primary" hidden>立即更新并重启</button>'+button('open-release','发布页')+'</div>','<span id="update-status">点击检查是否有新版本</span>')}
+      <div id="update-progress" hidden><i></i></div>
+      <pre id="update-notes" hidden></pre>
+      ${row('启动时静默检查更新',toggle('Update','AutoCheck',update.AutoCheck!==false,'启动时静默检查更新'),'每天最多检查一次，发现新版本仅在托盘轻提示')}
+      ${row('GitHub 加速镜像（可选）','<div class="inline mirror-row"><input id="update-mirror" value="'+esc(update.MirrorPrefix||'')+'" placeholder="留空直连或走系统代理" autocomplete="off" spellcheck="false">'+button('save-mirror','保存','check')+'</div>','仅在直连受阻时填镜像前缀')}
       ${row('开机自启','<input id="startup" type="checkbox" role="switch" aria-label="开机自启" disabled>','<span id="startup-status">正在查询注册表…</span>')}
       <div id="conflicts"></div>
       ${row('迁移公共启动项',button('migrate','备份并迁移'),'仅移动 MouseInc.exe.lnk，保留原程序')}
       ${row('低内存自动休眠',toggle('Glass','LowMemoryMode',glass.LowMemoryMode,'低内存自动休眠'))}
-      ${row('Lite2alls · v1.0',button('refresh','刷新背景','refresh'),`启动台 · 鼠标手势 · 文件快览 · ${document.documentElement.dataset.gpu?'WebGL2 液态玻璃':'CSS 磨砂'} · 可正常截屏`)}
+      ${row('Lite2alls · v'+esc(appVer),button('refresh','刷新背景','refresh'),`启动台 · 鼠标手势 · 文件快览 · 快速搜索 · ${document.documentElement.dataset.gpu?'WebGL2 液态玻璃':'CSS 磨砂'}`)}
       ${row('退出后台运行',button('quit','退出 Lite2alls','power'))}
     `)}
   </div>`;
@@ -265,6 +272,7 @@ export function settingsView(ctx) {
   };
   $('#open-recent-peek').onclick=()=>preview?ctx.toast('预览模式不弹出独立快览'):rpc('openQuickPeekRecent').catch(e=>ctx.toast(e.message));
   bindSearchSettings(ctx,signal);
+  bindUpdateSettings(ctx,signal);
   $('#scan').onclick=()=>ctx.geek();
   $('#bak').onclick=async()=>{ const path=await rpc('pickFile',{kind:'bak'});if(path) await ctx.geek(path); };
   $('#ink').onclick=()=>rightInk(ctx);
@@ -365,4 +373,62 @@ function bindSearchSettings(ctx,signal) {
   rebuild.onclick=async()=>{ if(await ctx.flush()){await rpc('rebuildSearchIndex');refresh();} };
   open.onclick=async()=>{ if(await ctx.flush()) await rpc('openQuickSearch'); };
   refresh();
+}
+
+function bindUpdateSettings(ctx,signal) {
+  const {$}=ctx;
+  const statusEl=$('#update-status'), checkBtn=$('#check-update'), applyBtn=$('#apply-update'), releaseBtn=$('#open-release');
+  const progressBox=$('#update-progress'), progressBar=progressBox.firstChild, notesBox=$('#update-notes');
+  const mirrorInput=$('#update-mirror'), saveMirrorBtn=$('#save-mirror');
+  function renderStatus(s){
+    if(signal.aborted||!s) return;
+    const busy=s.Phase==='checking'||s.Phase==='downloading'||s.Phase==='verifying'||s.Phase==='applying';
+    const available=s.Phase==='available';
+    const showProgress=s.Phase==='downloading'||s.Phase==='verifying'||s.Phase==='applying';
+    checkBtn.disabled=busy||preview;
+    applyBtn.hidden=!available;
+    applyBtn.disabled=busy||preview||s.WritableInstallDir===false;
+    progressBox.hidden=!showProgress;
+    if(showProgress) progressBar.style.width=Math.max(4,Math.min(100,s.Progress||0))+'%';
+    if(available&&s.ReleaseNotes){
+      notesBox.textContent=s.ReleaseNotes.trim();
+      notesBox.hidden=false;
+    }else if(!showProgress){
+      notesBox.hidden=true;
+    }
+    let text=s.Message;
+    if(!text){
+      if(s.WritableInstallDir===false) text='当前程序目录无写入权限，可点击「发布页」手动更新';
+      else if(s.LastCheckedUtc){
+        const d=new Date(s.LastCheckedUtc);
+        text=isNaN(d.getTime())?'点击检查是否有新版本':'上次检查：'+d.toLocaleString('zh-CN');
+      }else text='点击检查是否有新版本';
+    }
+    statusEl.textContent=text;
+    statusEl.className=s.Phase==='error'?'destructive':(available?'on':'');
+  }
+  ctx.updateStatusChange=renderStatus;
+  rpc('getUpdateStatus').then(renderStatus).catch(err=>{ if(!signal.aborted) statusEl.textContent=err.message; });
+  checkBtn.onclick=async()=>{
+    if(preview) return ctx.toast('预览模式不联网检查更新');
+    await ctx.flush();
+    try{ renderStatus(await rpc('checkUpdate')); }
+    catch(err){ if(!signal.aborted){ statusEl.textContent=err.message; ctx.toast(err.message); } }
+  };
+  applyBtn.onclick=async()=>{
+    if(preview) return ctx.toast('预览模式不执行更新');
+    if(!await ctx.flush()) return;
+    try{ renderStatus(await rpc('applyUpdate')); }
+    catch(err){ if(!signal.aborted){ statusEl.textContent=err.message; ctx.toast(err.message); } }
+  };
+  releaseBtn.onclick=()=>preview?ctx.toast('预览模式不打开外部页面'):rpc('openReleasePage').catch(err=>ctx.toast(err.message));
+  saveMirrorBtn.onclick=async()=>{
+    if(preview) return ctx.toast('预览模式不保存镜像设置');
+    try{
+      const saved=await rpc('saveUpdateSettings',{MirrorPrefix:mirrorInput.value.trim()});
+      ctx.state.Update=saved;
+      mirrorInput.value=saved.MirrorPrefix||'';
+      ctx.toast(saved.MirrorPrefix?'已保存加速镜像':'已清空镜像，使用直连或系统代理');
+    }catch(err){ ctx.toast(err.message); }
+  };
 }

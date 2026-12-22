@@ -860,6 +860,83 @@ internal static class Lite2allsTests
                 Check(fallbackHits.Count == 1 && fallbackHits[0].Name == "照片_002.jpg" && !fallbackHits[0].InCurrentFolder,
                     "本文件夹无匹配时应回退全局结果并标记为外部");
             });
+
+            Test("在线更新 SemVer 解析与比较", delegate
+            {
+                Version v;
+                Check(UpdateLogic.TryParseSemVer("v1.2.3", out v) && v.Major == 1 && v.Minor == 2 && v.Build == 3, "带 v 前缀解析失败");
+                Check(UpdateLogic.TryParseSemVer("1.2", out v) && v.Build == 0, "两段版本号补零失败");
+                Check(!UpdateLogic.TryParseSemVer("bad", out v) && !UpdateLogic.TryParseSemVer("1.-2.0", out v), "应拒绝非法版本号");
+                Check(UpdateLogic.IsNewer("v1.10.0", "1.2.0"), "1.10.0 应大于 1.2.0");
+                Check(!UpdateLogic.IsNewer("v1.2.0", "1.2.0"), "同版本不应提示更新");
+                Check(!UpdateLogic.IsNewer("v1.1.9", "1.2.0"), "旧版本不应提示更新");
+            });
+
+            Test("在线更新 SHA-256 提取与镜像地址校验", delegate
+            {
+                string sha = "3A945B896E6DF4B8CA366E1587CC6630DC1589D744F99DB3E4567E342BE04FAE";
+                Equal(sha, UpdateLogic.ExtractSha256("- SHA-256：`" + sha.ToLowerInvariant() + "`"));
+                Equal(sha, UpdateLogic.ExtractSha256("SHA256: " + sha));
+                Check(UpdateLogic.ExtractSha256("无校验码") == null, "无校验码应返回 null");
+                Equal("https://mirror.example.com/", UpdateLogic.NormalizeMirrorPrefix("mirror.example.com", false));
+                Check(UpdateLogic.NormalizeMirrorPrefix("ftp://bad.host", true) == "", "silentFallback 应清空非法协议");
+                bool rejected = false;
+                try { UpdateLogic.NormalizeMirrorPrefix("javascript:alert(1)", false); }
+                catch (ArgumentException) { rejected = true; }
+                Check(rejected, "应拒绝非 http/https 镜像协议");
+                Check(UpdateLogic.IsAllowedOfficialHost(new Uri(AppVersion.LatestReleaseApiUrl)), "官方 API 主机应受信任");
+                Check(!UpdateLogic.IsAllowedOfficialHost(new Uri("https://evil.example.com/file.zip")), "应拒绝非官方主机");
+                Equal("https://mirror.example.com/" + AppVersion.LatestReleaseApiUrl,
+                    UpdateLogic.BuildRequestUrl(AppVersion.LatestReleaseApiUrl, "mirror.example.com"));
+            });
+
+            Test("在线更新 Zip 安全解压、ZipSlip 拦截与校验", delegate
+            {
+                string upDir = Directory.CreateDirectory(Path.Combine(root, "upd")).FullName;
+                string goodZip = Path.Combine(upDir, "good.zip");
+                using (var archive = System.IO.Compression.ZipFile.Open(goodZip, System.IO.Compression.ZipArchiveMode.Create))
+                {
+                    foreach (string entryName in new[] {
+                        "Lite2alls/Lite2alls.exe",
+                        "Lite2alls/Microsoft.Web.WebView2.Core.dll",
+                        "Lite2alls/Microsoft.Web.WebView2.WinForms.dll",
+                        "Lite2alls/WebView2Loader.dll",
+                        "Lite2alls/web/index.html",
+                        "Lite2alls/web/peek.html",
+                        "Lite2alls/web/search.html" })
+                    {
+                        var entry = archive.CreateEntry(entryName);
+                        using (var writer = new StreamWriter(entry.Open())) writer.Write("ok");
+                    }
+                }
+                string extracted = UpdateLogic.SafeExtractZip(goodZip, Path.Combine(upDir, "stage"));
+                string err;
+                Check(UpdateLogic.ValidateStagedPayload(extracted, out err), "合法更新包校验失败: " + err);
+                Equal(64, UpdateLogic.ComputeFileSha256(goodZip).Length);
+
+                string badZip = Path.Combine(upDir, "evil.zip");
+                using (var archive = System.IO.Compression.ZipFile.Open(badZip, System.IO.Compression.ZipArchiveMode.Create))
+                {
+                    var entry = archive.CreateEntry("../escape.txt");
+                    using (var writer = new StreamWriter(entry.Open())) writer.Write("bad");
+                }
+                bool blocked = false;
+                try { UpdateLogic.SafeExtractZip(badZip, Path.Combine(upDir, "evil-stage")); }
+                catch (InvalidDataException) { blocked = true; }
+                Check(blocked, "应拦截 ZipSlip 路径穿越");
+            });
+
+            Test("在线更新 设置归一化与中文路径替换脚本", delegate
+            {
+                var st = new AppState();
+                st.Update.MirrorPrefix = "invalid host with spaces";
+                st.Normalize();
+                Equal("", st.Update.MirrorPrefix);
+                string script = UpdateLogic.BuildApplyScript(1234, @"F:\杂\Lite2alls's", @"C:\stage\Lite2alls",
+                    @"C:\stage", @"C:\dl.zip", @"C:\log.txt", @"C:\done.txt", "1.2.0");
+                Check(script.Contains(@"'F:\杂\Lite2alls''s'") && script.Contains("Rollback failed") &&
+                    script.Contains("$markerPath"), "替换脚本应安全转义单引号与中文路径并含回滚逻辑");
+            });
         }
         finally
         {

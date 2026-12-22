@@ -70,6 +70,16 @@ namespace Lite2alls.App
                             if (host.Preview) throw new InvalidOperationException("截图模式只允许读取预览数据");
                             data = await host.Controller.LaunchAsync(Find(host.State, Required(p, "appId")), host);
                         }
+                        else if (method == "checkUpdate")
+                        {
+                            if (host.Preview) throw new InvalidOperationException("截图模式禁止检查更新");
+                            data = await host.Controller.Updater.CheckForUpdateAsync(false);
+                        }
+                        else if (method == "applyUpdate")
+                        {
+                            if (host.Preview) throw new InvalidOperationException("截图模式禁止执行在线更新");
+                            data = await host.Controller.Updater.ApplyUpdateAsync();
+                        }
                         else
                         {
                             data = Dispatch(method, p);
@@ -141,6 +151,7 @@ namespace Lite2alls.App
             {
                 case "getState": return host.ClientState();
                 case "getSearchIndexStatus": return host.Controller.GetSearchIndexStatus();
+                case "getUpdateStatus": return host.Controller.Updater.GetStatus();
                 case "refreshBackdrop": return host.RefreshBackdrop();
                 case "getStartupStatus": return host.Preview ? new StartupStatus() : LoginStartupManager.GetStatus();
                 case "testGestureStroke":
@@ -173,6 +184,7 @@ namespace Lite2alls.App
                     });
                 case "openQuickSearch": host.Controller.OpenQuickSearch(); return true;
                 case "rebuildSearchIndex": host.Controller.RebuildSearchIndex(); return true;
+                case "openReleasePage": return host.Controller.Updater.OpenReleasePage();
                 case "pickIcon": return IconFor(Pick("icon"));
                 case "launchApp": return host.Controller.Launch(Find(host.State, Required(p, "appId")));
                 case "openQuickPeekRecent": host.Controller.OpenQuickPeekRecent(); return true;
@@ -281,6 +293,12 @@ namespace Lite2alls.App
                     next.Search = Patch(next.Search, p, "RecentOpened");
                     next.Search.Normalize();
                     result = next.Search;
+                    break;
+                case "saveUpdateSettings":
+                    next.Update = Patch(next.Update, p, "LastCheckedUtc");
+                    next.Update.MirrorPrefix = UpdateLogic.NormalizeMirrorPrefix(next.Update.MirrorPrefix, false);
+                    next.Update.Normalize();
+                    result = next.Update;
                     break;
                 case "saveGestureSettings": next.Gesture = Patch(gesture, p, "Rules", "Templates"); break;
                 case "saveLauncherSettings": next.Launcher = Patch(launcher, p, "Categories"); break;

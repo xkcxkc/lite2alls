@@ -12,6 +12,7 @@ namespace Lite2alls.Core
         public string LogsDir { get; private set; }
         public string LogPath { get; private set; }
         public string BackupsDir { get; private set; }
+        public string UpdatesDir { get; private set; }
 
         public AppPaths() : this(Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Lite2alls")) { }
@@ -25,6 +26,7 @@ namespace Lite2alls.Core
             LogsDir = Path.Combine(Root, "logs");
             LogPath = Path.Combine(LogsDir, "lite2alls.log");
             BackupsDir = Path.Combine(Root, "backups");
+            UpdatesDir = Path.Combine(Root, "updates");
         }
 
         public void EnsureDirectories()

@@ -450,7 +450,8 @@ namespace Lite2alls.App
                 backdrop = BackdropInfo(),
                 conflicts = conflicts,
                 preview = Preview,
-                captureExcluded = false
+                captureExcluded = false,
+                version = AppVersion.Current
             };
         }
 

@@ -155,7 +155,8 @@ const saves = {
   Gesture:p=>rpc('saveGestureSettings',p),
   Launcher:p=>rpc('saveLauncherSettings',p),
   Peek:p=>rpc('savePeekSettings',p),
-  Search:p=>rpc('saveQuickSearchSettings',p)
+  Search:p=>rpc('saveQuickSearchSettings',p),
+  Update:p=>rpc('saveUpdateSettings',p)
 };
 const queued = {}, sending = {};
 let saveTimer, saving;
@@ -198,7 +199,7 @@ function redraw() {
   controller?.abort();
   controller = new AbortController();
   ctx.signal = controller.signal;
-  ctx.keys = ctx.conflictUpdate = null;
+  ctx.keys = ctx.conflictUpdate = ctx.updateStatusChange = null;
   tip.hidden = true;
   closeMenu();
   rail.replaceChildren();
@@ -235,6 +236,7 @@ async function loadState(first=false) {
   ctx.state = data.state;
   ctx.conflicts = data.conflicts || [];
   ctx.captureExcluded = data.captureExcluded;
+  if (data.version) ctx.version = data.version;
   if (data.anchor) ctx.anchor = data.anchor;
   html.toggleAttribute('data-preview',preview);
   appearance();
@@ -253,6 +255,8 @@ events.addEventListener('stateChanged',()=>{ if(ctx.state && !preview) loadState
 events.addEventListener('searchDropAdded',({detail})=>{
   if (detail?.categoryName) toast('已添加 '+(detail.count||1)+' 项到「'+detail.categoryName+'」');
 });
+events.addEventListener('updateStatus',e=>{ ctx.updateStatusChange?.(e.detail.data); });
+events.addEventListener('updatedNotice',e=>{ if(e.detail.version) toast('已成功更新至 Lite2alls v'+e.detail.version); });
 events.addEventListener('view',e=>{
   if (e.detail.anchor) ctx.anchor = e.detail.anchor;
   show(e.detail.view);

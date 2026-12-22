@@ -261,6 +261,12 @@ input[type=range]::-webkit-slider-thumb { appearance:none; width:17px; height:17
 #search-limit { min-width:112px; padding-block:4px }
 @media (max-width:660px) { #quicksearch .search-pairs { grid-template-columns:1fr } }
 #index-status { overflow-wrap:anywhere }
+.update-actions { flex-wrap:wrap; justify-content:flex-end }
+.mirror-row { width:53%; gap:8px }
+.mirror-row input { flex:1; min-width:0; height:32px; border-radius:10px; padding:0 10px; background:var(--layer); box-shadow:inset 0 0 0 1px var(--hair); font-size:12.5px }
+#update-progress { height:6px; border-radius:99px; margin:2px 1px 10px; background:rgb(var(--contrast)/.1); overflow:hidden }
+#update-progress i { display:block; height:100%; width:0; border-radius:inherit; background:var(--solid); transition:width .18s var(--ease) }
+#update-notes { margin:0 0 10px; padding:10px 12px; max-height:170px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font:12px/1.55 var(--font); color:var(--muted); background:rgb(var(--contrast)/.045); border-radius:12px; box-shadow:inset 0 0 0 1px var(--hair); user-select:text }
 .chips { display:flex; gap:6px; flex-wrap:wrap; margin:9px 0 4px }
 .chips button { border-radius:20px; font-size:12px; min-height:28px; overflow:hidden }
 

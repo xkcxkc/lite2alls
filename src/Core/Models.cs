@@ -12,6 +12,7 @@ namespace Lite2alls.Core
         public GestureSettings Gesture = new GestureSettings();
         public PeekSettings Peek = new PeekSettings();
         public SearchSettings Search = new SearchSettings();
+        public UpdateSettings Update = new UpdateSettings();
         public List<string> ImportedSources = new List<string>();
 
         public void Normalize()
@@ -62,6 +63,8 @@ namespace Lite2alls.Core
             Search = Search ?? new SearchSettings();
             if (migrateSearch) Search.UpgradeFromV2();
             Search.Normalize();
+            Update = Update ?? new UpdateSettings();
+            Update.Normalize();
         }
 
         internal static int Range(int value, int min, int max, int fallback)
@@ -123,6 +126,19 @@ namespace Lite2alls.Core
             CustomRoots = Clean(CustomRoots, int.MaxValue);
             ExcludeDirNames = Clean(ExcludeDirNames ?? new SearchSettings().ExcludeDirNames, int.MaxValue);
             RecentOpened = Clean(RecentOpened, 64);
+        }
+    }
+
+    public sealed class UpdateSettings
+    {
+        public bool AutoCheck = true;
+        public string MirrorPrefix = "";
+        public string LastCheckedUtc = "";
+
+        public void Normalize()
+        {
+            MirrorPrefix = UpdateLogic.NormalizeMirrorPrefix(MirrorPrefix, true);
+            LastCheckedUtc = string.IsNullOrWhiteSpace(LastCheckedUtc) ? "" : LastCheckedUtc.Trim();
         }
     }
 

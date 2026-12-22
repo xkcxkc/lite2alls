@@ -176,6 +176,9 @@ namespace Lite2alls.App
                     missingRejected, "Desk accepts arbitrary files, folders, and invalid PNG safely");
                 Check(!previewApp.Search.IsDraggingFile && !previewApp.Launcher.CanAcceptSearchDrop,
                     "Coexistence initial drag/drop state");
+                UpdateStatusDto upd = previewApp.Updater.GetStatus();
+                Check(upd.CurrentVersion == AppVersion.Current && upd.Phase == "idle" &&
+                    UpdateLogic.CanWriteInstallDir(paths.Root), "ReleaseUpdater initial status and writable probe");
             }
 
             byte[] lnkClsid = { 0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };

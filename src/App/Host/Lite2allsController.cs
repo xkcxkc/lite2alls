@@ -17,6 +17,7 @@ namespace Lite2alls.App
         internal LauncherHostForm Launcher { get; private set; }
         internal PeekHostForm Peek { get; private set; }
         internal SearchHostForm Search { get; private set; }
+        internal ReleaseUpdater Updater { get; private set; }
         internal IFileIndexProvider SearchIndex { get; private set; }
         private CompactFileIndex sampleIndex;
         internal CompactFileIndex SearchSnapshot { get { return Preview ? sampleIndex : SearchIndex.Snapshot; } }
@@ -38,6 +39,39 @@ namespace Lite2alls.App
             Launcher = new LauncherHostForm(this);
             Search = new SearchHostForm(this);
             Peek = new PeekHostForm(this);
+            Updater = new ReleaseUpdater(this);
+            Updater.StatusChanged += delegate(UpdateStatusDto status)
+            {
+                if (!closing && Launcher != null && Launcher.IsHandleCreated && !Launcher.IsDisposed)
+                {
+                    try { Launcher.BeginInvoke((Action)(() => { if (!closing) Launcher.Post(new { type = "updateStatus", data = status }); })); }
+                    catch (InvalidOperationException) { }
+                }
+            };
+            Updater.UpdateAvailableSilently += delegate(string version)
+            {
+                if (!closing && tray != null)
+                {
+                    try { Launcher.BeginInvoke((Action)(() => { if (!closing && tray != null) tray.ShowUpdateAvailable(version); })); }
+                    catch (InvalidOperationException) { }
+                }
+            };
+            Updater.JustUpdatedNotice += delegate(string version)
+            {
+                if (!closing && Launcher != null && Launcher.IsHandleCreated && !Launcher.IsDisposed)
+                {
+                    try
+                    {
+                        Launcher.BeginInvoke((Action)(() =>
+                        {
+                            if (closing) return;
+                            if (tray != null) tray.ShowUpdatedNotice(version);
+                            Launcher.Post(new { type = "updatedNotice", version });
+                        }));
+                    }
+                    catch (InvalidOperationException) { }
+                }
+            };
             if (!Preview)
             {
                 SearchIndex = new DirectoryIndexProvider(paths, Report, Peek.NotifyMouseActivity);
@@ -56,6 +90,7 @@ namespace Lite2alls.App
                 Launcher.CheckProcesses();
                 dialogs = new FileDialogWatcher(this);
                 dialogs.Reload();
+                Updater.OnAppStarted();
                 if (State.Search.Enabled) Launcher.BeginInvoke(new Action(WarmSearch));
             }
             DispatchCommand(args);
