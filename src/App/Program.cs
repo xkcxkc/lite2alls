@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -164,6 +165,7 @@ namespace Lite2alls.App
             var cache = new IconCacheStore(paths);
             byte[] icon = new ShellIconExtractor(cache).ExtractBestIconPng(@"C:\Windows\notepad.exe");
             Check(IconCacheStore.IsPng(icon), "ShellIconExtractor PNG");
+            TestSearchIcons();
 
             using (Icon trayIc = Win32Interop.LoadTrayIcon())
                 Check(trayIc != null && trayIc.Width >= 16, "Embedded TrayIcon " + (trayIc == null ? "null" : trayIc.Width + "x" + trayIc.Height));
@@ -224,6 +226,79 @@ namespace Lite2alls.App
 
             string version = CoreWebView2Environment.GetAvailableBrowserVersionString();
             Check(!string.IsNullOrEmpty(version), "WebView2 Runtime " + version);
+        }
+
+        private static void TestSearchIcons()
+        {
+            Check(new[] { ".exe", ".EXE", ".lnk", ".ico", ".url", ".msi", ".scr", ".cpl" }
+                .All(ShellIconExtractor.HasPerFileIcon) &&
+                !new[] { ".txt", ".png", ".pdf", "", null }.Any(ShellIconExtractor.HasPerFileIcon),
+                "Search per-file extensions");
+            Check(!new[] { Win32Interop.INVALID_FILE_ATTRIBUTES, Win32Interop.FILE_ATTRIBUTE_DIRECTORY,
+                Win32Interop.FILE_ATTRIBUTE_OFFLINE, Win32Interop.FILE_ATTRIBUTE_RECALL_ON_OPEN,
+                Win32Interop.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS }.Any(ShellIconExtractor.IsSafeLocalFileAttributes) &&
+                ShellIconExtractor.IsSafeLocalFileAttributes(128u) && ShellIconExtractor.IsSafeLocalFileAttributes(0x400u),
+                "Search icon attributes");
+            const string notepad = @"C:\Windows\notepad.exe";
+            Check(new[] { @"\\server\share\a.exe", @"\\?\UNC\server\share\a.exe", "", "relative.exe" }
+                .All(ShellIconExtractor.IsRemoteOrSlowPath) && !ShellIconExtractor.IsRemoteOrSlowPath(notepad),
+                "Search icon local paths");
+            const string prefix = "data:image/png;base64,";
+            string notepadIcon = ShellIconExtractor.ExtractSearchIconDataUrl(notepad);
+            string explorerIcon = ShellIconExtractor.ExtractSearchIconDataUrl(@"C:\Windows\explorer.exe");
+            string genericExeIcon = SearchBridgeHandler.ExtensionIcon(".exe");
+            Check(new[] { notepadIcon, explorerIcon }.All(src => src.StartsWith(prefix, StringComparison.Ordinal) &&
+                IconCacheStore.IsPng(Convert.FromBase64String(src.Substring(prefix.Length)))) &&
+                notepadIcon != explorerIcon && notepadIcon != genericExeIcon && explorerIcon != genericExeIcon,
+                "Search distinct executable PNGs");
+
+            int misses = 0;
+            using (var loader = new SearchIconLoader(3, path =>
+            {
+                if (path != "missing") return path;
+                misses++;
+                return "";
+            }))
+            {
+                string value;
+                foreach (string key in new[] { "1", "2", "3", "1", "4" }) loader.GetOrExtractSync(key);
+                Check(loader.CacheCount == 3 && loader.TryGetCached("1", out value) &&
+                    !loader.TryGetCached("2", out value) && loader.TryGetCached("3", out value) &&
+                    loader.TryGetCached("4", out value), "Search icon LRU");
+                Check(loader.GetOrExtractSync("missing") == "" && loader.TryGetCached("MISSING", out value) &&
+                    value == "" && loader.GetOrExtractSync("missing") == "" && misses == 1, "Search negative cache");
+            }
+
+            using (var done = new ManualResetEventSlim())
+            using (var cancel = new CancellationTokenSource())
+            {
+                var received = new List<int>();
+                bool sta = true, stale = false;
+                using (var loader = new SearchIconLoader(10, path =>
+                {
+                    sta &= Thread.CurrentThread.GetApartmentState() == ApartmentState.STA;
+                    if (path == "cancel") cancel.Cancel();
+                    return path;
+                }))
+                {
+                    var jobs = Enumerable.Range(0, 6).Reverse().Select(i =>
+                        new SearchIconJob { Row = i, Path = i.ToString() }).ToList();
+                    loader.Enqueue(1, jobs, CancellationToken.None, (v, updates) =>
+                    {
+                        received.AddRange(updates.Select(u => u.row));
+                        if (received.Count == 6) done.Set();
+                    });
+                    Check(done.Wait(5000) && sta && received.SequenceEqual(Enumerable.Range(0, 6)),
+                        "Search icon STA row order");
+                    done.Reset();
+                    loader.Enqueue(2, new List<SearchIconJob> { new SearchIconJob { Path = "cancel" } },
+                        cancel.Token, (v, updates) => stale = true);
+                    // 等待取消发生，再用同一工作线程的下一批确认旧批次已退出。
+                    Check(cancel.Token.WaitHandle.WaitOne(5000), "Search icon cancellation requested");
+                    loader.Enqueue(3, jobs, CancellationToken.None, (v, updates) => done.Set());
+                    Check(done.Wait(5000) && !stale, "Search icon cancellation");
+                }
+            }
         }
 
         private static void TestSearch(AppPaths paths, string root)

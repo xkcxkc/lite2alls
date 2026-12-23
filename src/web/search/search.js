@@ -94,6 +94,22 @@ async function action(method,i=selected){
     if(method==='copyPath') toast('已复制路径');
   }catch(e){toast(e);}
 }
+function setGlyph(glyph,hit,src,isLocal){
+  const fallback=()=>glyph.innerHTML=icon(hit.Kind==='app'?'grid':hit.Kind==='folder'?'folder':'office',isLocal?20:25);
+  if(!src){ fallback(); return; }
+  let image=glyph.querySelector('img');
+  if(image){
+    image.onerror=fallback;
+    if(image.getAttribute('src')!==src) image.src=src;
+    return;
+  }
+  image=new Image();
+  image.alt='';
+  image.draggable=false;
+  image.onerror=fallback;
+  image.src=src;
+  glyph.replaceChildren(image);
+}
 function render(result){
   clearDrag();
   const same=lastText===input.value && lastFilter===filter;
@@ -131,16 +147,7 @@ function render(result){
     row.setAttribute('role','option');
     row.setAttribute('aria-selected','false');
     row.title=hit.FullPath;
-    const src=result.icons[hit.icon];
-    const fallback=()=>glyph.innerHTML=icon(hit.Kind==='app'?'grid':hit.Kind==='folder'?'folder':'office',isLocal?20:25);
-    if(src){
-      const image=new Image();
-      image.alt='';
-      image.draggable=false;
-      image.onerror=fallback;
-      image.src=src;
-      glyph.append(image);
-    }else fallback();
+    setGlyph(glyph,hit,result.icons[hit.icon],isLocal);
     const type=hit.Kind==='folder'?'文件夹':hit.Kind==='app'?'应用':hit.Extension.slice(1,9).toUpperCase()||'文件';
     const peek=element('button','peek');
     peek.innerHTML=eye;
@@ -263,7 +270,7 @@ function shown(state,focus){
     generation++;
     cancelQueries();
     clearTimeout(debounce); clearTimeout(statusRefresh);
-    rows=[]; version=null; selected=-1;
+    rows=[]; itemNodes=[]; version=null; selected=-1;
     list.replaceChildren();
     input.blur();
     drawChips(state.chips||[]);
@@ -287,6 +294,14 @@ function shown(state,focus){
   schedule(0);
 }
 channel?.addEventListener('message',({data:m})=>{
+  if(m.type==='icons'){
+    if(!visible||compact||!m.data||m.data.version!==version||!Array.isArray(m.data.items)) return;
+    for(const {row,src} of m.data.items){
+      const node=itemNodes[row], hit=rows[row];
+      if(node&&hit&&src) setGlyph(node.querySelector('.glyph'),hit,src,explorerMode&&!!hit.InCurrentFolder);
+    }
+    return;
+  }
   if(m.id!=null){
     const task=pending.get(m.id);
     if(!task) return;

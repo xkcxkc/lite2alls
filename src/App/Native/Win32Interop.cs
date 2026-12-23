@@ -9,6 +9,21 @@ namespace Lite2alls.App
 {
     internal static class Win32Interop
     {
+        internal const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFFu;
+        internal const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010u;
+        internal const uint FILE_ATTRIBUTE_OFFLINE = 0x00001000u;
+        internal const uint FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x00040000u;
+        internal const uint FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000u;
+        internal const uint DRIVE_UNKNOWN = 0u;
+        internal const uint DRIVE_NO_ROOT_DIR = 1u;
+        internal const uint DRIVE_REMOTE = 4u;
+        internal const uint DRIVE_CDROM = 5u;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        internal static extern uint GetFileAttributesW(string fileName);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        internal static extern uint GetDriveTypeW(string rootPathName);
+
         internal const int WH_KEYBOARD_LL = 13;
         internal const int WH_MOUSE_LL = 14;
         internal const int GWL_STYLE = -16;

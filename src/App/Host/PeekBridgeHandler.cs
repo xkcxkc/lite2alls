@@ -32,10 +32,6 @@ namespace Lite2alls.App
         internal readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 128 * 1024 * 1024 };
         private static readonly ConcurrentDictionary<string, string> ExtensionIconCache =
             new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private static readonly HashSet<string> UniqueIconExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ".exe", ".lnk", ".ico", ".url", ".msi"
-        };
         private readonly PeekHostForm host;
         private readonly AppPaths paths;
         private readonly RangeFileStreamer files;
@@ -157,7 +153,7 @@ namespace Lite2alls.App
             {
                 bool cacheByExt = meta.Kind != PreviewKind.Folder &&
                     !string.IsNullOrEmpty(meta.Extension) &&
-                    !UniqueIconExtensions.Contains(meta.Extension);
+                    !ShellIconExtractor.HasPerFileIcon(meta.Extension);
                 string cachedId;
                 if (cacheByExt && ExtensionIconCache.TryGetValue(meta.Extension, out cachedId) &&
                     File.Exists(Path.Combine(paths.IconsDir, cachedId + ".png")))

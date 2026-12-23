@@ -27,18 +27,28 @@ namespace Lite2alls.App
         private List<SearchHit> hits;
         private int revision;
         private CancellationTokenSource pending;
+        private static readonly SearchIconLoader IconLoader = new SearchIconLoader();
+        private CancellationTokenSource iconPending;
 
         internal SearchBridgeHandler(SearchHostForm form) { host = form; }
 
         internal void Cancel()
         {
             if (pending != null) { pending.Cancel(); pending = null; }
+            if (iconPending != null)
+            {
+                var old = iconPending;
+                iconPending = null;
+                old.Cancel();
+                old.Dispose();
+            }
+            IconLoader.CancelPending();
             hits = null;
             revision++;
         }
 
         // 只查询扩展名的系统图标，避免访问云端占位文件和运行外部缩略图处理程序。
-        private static string ExtensionIcon(string ext)
+        internal static string ExtensionIcon(string ext)
         {
             W.SHFILEINFO info;
             bool folder = ext == "<folder>";
@@ -80,6 +90,7 @@ namespace Lite2alls.App
             string contextDir = host.ContextDir;
             IList<LocalDirEntry> localEntries = host.IsExplorerMode ? host.LocalEntries : null;
             var launcher = host.DialogHandle == IntPtr.Zero ? state.Launcher : null;
+            bool previewMode = App.Preview;
             int version = revision;
             using (var request = new CancellationTokenSource())
             {
@@ -92,24 +103,63 @@ namespace Lite2alls.App
                         var items = SearchQueryEngine.Search(index, launcher, state.Search, text, filter, contextDir, localEntries, token);
                         var icons = new Dictionary<string, string>();
                         var rows = new List<object>();
-                        foreach (SearchHit item in items)
+                        var pendingIcons = new List<SearchIconJob>();
+                        for (int i = 0; i < items.Count; i++)
                         {
                             token.ThrowIfCancellationRequested();
+                            SearchHit item = items[i];
                             string key = item.Kind == "app" ? "app:" + item.AppId :
                                 item.Kind == "folder" ? "folder" : "ext:" + item.Extension;
+                            if (item.Kind == "file" && ShellIconExtractor.HasPerFileIcon(item.Extension))
+                            {
+                                string cached;
+                                if (!IconLoader.TryGetCached(item.FullPath, out cached))
+                                {
+                                    if (previewMode) cached = IconLoader.GetOrExtractSync(item.FullPath);
+                                    else pendingIcons.Add(new SearchIconJob { Row = i, Path = item.FullPath });
+                                }
+                                if (!string.IsNullOrEmpty(cached))
+                                {
+                                    key = "file:" + i;
+                                    icons[key] = cached;
+                                }
+                            }
                             if (!icons.ContainsKey(key)) icons.Add(key, GetIcon(item));
                             rows.Add(new { item.Kind, item.Name, item.ParentPath, item.Extension,
                                 item.FullPath, item.MatchRanges, item.AppId, item.IconHash, item.Score,
                                 item.InCurrentFolder, icon = key });
                         }
-                        return new { version, rows, icons, items };
+                        return new { version, rows, icons, items, pendingIcons };
                     }, token);
                     token.ThrowIfCancellationRequested();
                     hits = result.items;
+                    if (result.pendingIcons.Count > 0)
+                    {
+                        var iconCts = new CancellationTokenSource();
+                        iconPending = iconCts;
+                        CancellationToken iconToken = iconCts.Token;
+                        IconLoader.Enqueue(version, result.pendingIcons, iconToken,
+                            delegate(int v, List<SearchIconUpdate> batch) { PublishIcons(v, batch, iconToken); });
+                    }
                     return new { result.version, result.rows, result.icons };
                 }
                 finally { if (pending == request) pending = null; }
             }
+        }
+
+        private void PublishIcons(int version, List<SearchIconUpdate> batch, CancellationToken token)
+        {
+            if (token.IsCancellationRequested || host.IsDisposed || !host.IsHandleCreated) return;
+            try
+            {
+                host.BeginInvoke(new Action(delegate
+                {
+                    if (token.IsCancellationRequested || version != revision || !host.Visible || host.Compact) return;
+                    host.Post(new { type = "icons", data = new { version, items = batch } });
+                }));
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
         }
 
         private static string Text(Map p, string key)

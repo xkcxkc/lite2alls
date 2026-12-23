@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -19,6 +20,108 @@ namespace Lite2alls.App
 
     public sealed class ShellIconExtractor
     {
+        private static readonly HashSet<string> PerFileIcons = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".lnk", ".ico", ".url", ".msi", ".scr", ".cpl"
+        };
+        private const uint RecallFlags = Win32Interop.FILE_ATTRIBUTE_OFFLINE |
+            Win32Interop.FILE_ATTRIBUTE_RECALL_ON_OPEN | Win32Interop.FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+
+        internal static bool HasPerFileIcon(string extension)
+        {
+            return !string.IsNullOrEmpty(extension) && PerFileIcons.Contains(extension);
+        }
+
+        internal static bool IsSafeLocalFileAttributes(uint attrs)
+        {
+            // 保留 WindowsApps 的 AppExecLink 别名。
+            return attrs != Win32Interop.INVALID_FILE_ATTRIBUTES &&
+                (attrs & (Win32Interop.FILE_ATTRIBUTE_DIRECTORY | RecallFlags)) == 0;
+        }
+
+        private static bool HasDriveRoot(string path)
+        {
+            return path.Length >= 3 && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+        }
+
+        internal static bool IsRemoteOrSlowPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return true;
+            string effective = path.Trim();
+            if (effective.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return true;
+            if (effective.StartsWith(@"\\?\", StringComparison.Ordinal)) effective = effective.Substring(4);
+            else if (effective.StartsWith(@"\\", StringComparison.Ordinal)) return true;
+            if (!HasDriveRoot(effective)) return true;
+            uint drive = Win32Interop.GetDriveTypeW(effective.Substring(0, 2) + "\\");
+            return drive == Win32Interop.DRIVE_REMOTE || drive == Win32Interop.DRIVE_CDROM ||
+                drive == Win32Interop.DRIVE_UNKNOWN || drive == Win32Interop.DRIVE_NO_ROOT_DIR;
+        }
+
+        private static bool IsBlockedShortcutRef(string rawRef)
+        {
+            if (string.IsNullOrWhiteSpace(rawRef)) return false;
+            string expanded = Environment.ExpandEnvironmentVariables(rawRef).Trim();
+            // 裸 DLL 名允许由系统解析，UNC 和扩展路径统一交给盘符检查。
+            if (!expanded.StartsWith(@"\\", StringComparison.Ordinal) && !HasDriveRoot(expanded)) return false;
+            if (IsRemoteOrSlowPath(expanded)) return true;
+            uint attrs = Win32Interop.GetFileAttributesW(expanded);
+            return attrs != Win32Interop.INVALID_FILE_ATTRIBUTES && (attrs & RecallFlags) != 0;
+        }
+
+        internal static bool IsSafeLocalIconSource(string path)
+        {
+            if (IsRemoteOrSlowPath(path) || !IsSafeLocalFileAttributes(Win32Interop.GetFileAttributesW(path)))
+                return false;
+            if (!string.Equals(Path.GetExtension(path), ".lnk", StringComparison.OrdinalIgnoreCase)) return true;
+            try
+            {
+                ShortcutInfo link = ReadShortcut(path);
+                string refPath = !string.IsNullOrEmpty(link.IconPath) ? link.IconPath : link.TargetPath;
+                return !IsBlockedShortcutRef(refPath);
+            }
+            catch (Exception) { return false; }
+        }
+
+        internal static byte[] ExtractSearchIconPng(string path)
+        {
+            if (!IsSafeLocalIconSource(path)) return null;
+            Win32Interop.SHFILEINFO info;
+            uint size = (uint)Marshal.SizeOf(typeof(Win32Interop.SHFILEINFO));
+            byte[] data = null;
+            if (Win32Interop.SHGetFileInfoW(path, 0, out info, size, 0x4000 /* SHGFI_SYSICONINDEX */) != IntPtr.Zero)
+                data = FromImageList(info.iIcon, Win32Interop.SHIL_EXTRALARGE);
+            if (data == null && Win32Interop.SHGetFileInfoW(path, 0, out info, size, 0x100 /* SHGFI_ICON */) != IntPtr.Zero &&
+                info.hIcon != IntPtr.Zero)
+            {
+                try
+                {
+                    using (Icon ic = Icon.FromHandle(info.hIcon)) data = Encode(ic, false);
+                }
+                catch (ArgumentException) { }
+                catch (ExternalException) { }
+                finally { Win32Interop.DestroyIcon(info.hIcon); }
+            }
+            if (data == null)
+            {
+                try
+                {
+                    using (Icon associated = Icon.ExtractAssociatedIcon(path))
+                        if (associated != null) data = Encode(associated, false);
+                }
+                catch (ArgumentException) { }
+                catch (ExternalException) { }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            return data;
+        }
+
+        internal static string ExtractSearchIconDataUrl(string path)
+        {
+            byte[] png = ExtractSearchIconPng(path);
+            return png == null ? "" : "data:image/png;base64," + Convert.ToBase64String(png);
+        }
+
         private readonly IconCacheStore cache;
         public string LastIconId { get; private set; }
 
