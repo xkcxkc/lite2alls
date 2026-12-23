@@ -237,6 +237,13 @@ namespace Lite2alls.App
         internal static extern IntPtr GetShellWindow();
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         internal static extern int GetWindowLong(IntPtr hwnd, int index);
+        internal const int GWL_EXSTYLE = -20;
+        internal const uint WS_EX_TOPMOST = 0x00000008u;
+        internal const uint GW_HWNDPREV = 3u;
+        [DllImport("user32.dll")]
+        internal static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        internal static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
         [DllImport("dwmapi.dll")]
         internal static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out WindowBounds rect, int cbAttribute);
         [DllImport("user32.dll")]
@@ -356,15 +363,15 @@ namespace Lite2alls.App
         internal static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
         [DllImport("user32.dll")]
         internal static extern int SetWindowRgn(IntPtr hwnd, IntPtr hrgn, bool redraw);
-        [DllImport("gdi32.dll")]
+        [DllImport("gdi32.dll", SetLastError = true)]
         internal static extern IntPtr CreateCompatibleDC(IntPtr dc);
         [DllImport("gdi32.dll")]
         internal static extern bool DeleteDC(IntPtr dc);
         [DllImport("gdi32.dll")]
         internal static extern bool DeleteObject(IntPtr obj);
-        [DllImport("gdi32.dll")]
+        [DllImport("gdi32.dll", SetLastError = true)]
         internal static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
-        [DllImport("gdi32.dll")]
+        [DllImport("gdi32.dll", SetLastError = true)]
         internal static extern IntPtr CreateDIBSection(IntPtr dc, ref BitmapHeader info, uint usage,
             out IntPtr bits, IntPtr section, uint offset);
         [DllImport("gdi32.dll", SetLastError = true)]

@@ -110,8 +110,64 @@ namespace Lite2alls.App
             Console.WriteLine("PASS " + label);
         }
 
+        private static void TestGestureOverlayZOrder()
+        {
+            var dummy = new NativeWindow();
+            try
+            {
+                dummy.CreateHandle(new CreateParams {
+                    X = 0, Y = 0, Width = 16, Height = 16,
+                    Style = unchecked((int)0x90000000), ExStyle = 0x08000080
+                });
+                Check(Win32Interop.IsWindowVisible(dummy.Handle) &&
+                    (Win32Interop.GetWindowLong(dummy.Handle, Win32Interop.GWL_EXSTYLE) &
+                    Win32Interop.WS_EX_TOPMOST) == 0, "手势测试窗口可见且非置顶");
+
+                using (var trail = new TrailOverlayWindow())
+                using (var hud = new GestureHudWindow())
+                {
+                    var settings = DefaultStateFactory.CreateDefault().Gesture;
+                    var points = new[] { new PointF(100, 80), new PointF(60, 80), new PointF(20, 80) };
+                    var rule = new GestureRule { Name = "唤起启动台", ActionType = GestureActionType.ToggleLauncher };
+                    trail.Render(points, settings, true);
+                    hud.Render(rule, settings);
+                    Check(trail.IsVisibleOverlay && hud.IsVisibleOverlay, "轨迹和提示均可见");
+                    const uint required = Win32Interop.WS_EX_TOPMOST | 0x80000u;
+                    Check((Win32Interop.GetWindowLong(trail.Handle, Win32Interop.GWL_EXSTYLE) & required) == required &&
+                        (Win32Interop.GetWindowLong(hud.Handle, Win32Interop.GWL_EXSTYLE) & required) == required,
+                        "轨迹和提示均为置顶分层窗口");
+                    Check(!trail.IsDemotedBelowNonTopmost() && !hud.IsDemotedBelowNonTopmost(),
+                        "轨迹和提示位于普通窗口之上");
+
+                    const uint flags = 0x0001u | 0x0002u | 0x0010u;
+                    Check(Win32Interop.SetWindowPos(trail.Handle, new IntPtr(1), 0, 0, 0, 0, flags),
+                        "轨迹窗口置底");
+                    Check(trail.IsDemotedBelowNonTopmost(), "检测轨迹降级");
+                    trail.Render(points, settings, true);
+                    Check(!trail.IsDemotedBelowNonTopmost() && trail.IsVisibleOverlay, "轨迹重绘恢复置顶");
+
+                    Check(!hud.Render(rule, settings), "提示命中缓存");
+                    Check(Win32Interop.SetWindowPos(hud.Handle, new IntPtr(1), 0, 0, 0, 0, flags),
+                        "提示窗口置底");
+                    Check(hud.IsDemotedBelowNonTopmost(), "检测提示降级");
+                    hud.Render(rule, settings);
+                    Check(!hud.IsDemotedBelowNonTopmost() && hud.IsVisibleOverlay, "提示命中缓存时恢复置顶");
+
+                    trail.Hide();
+                    hud.Hide();
+                    Check(!Win32Interop.IsWindowVisible(trail.Handle) && !Win32Interop.IsWindowVisible(hud.Handle),
+                        "轨迹和提示均已隐藏");
+                }
+            }
+            finally
+            {
+                if (dummy.Handle != IntPtr.Zero) dummy.DestroyHandle();
+            }
+        }
+
         private static void Test(AppPaths paths)
         {
+            TestGestureOverlayZOrder();
             var state = DefaultStateFactory.CreateDefault();
             var match = DtwRecognizer.Match(new[] { new Point(100, 0), new Point(50, 0), Point.Empty }, "*", state.Gesture);
             Check(match != null && match.ActionType == GestureActionType.ToggleLauncher, "Core DTW LEFT");

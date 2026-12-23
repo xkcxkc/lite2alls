@@ -14,14 +14,21 @@ namespace Lite2alls.App
         private int previousSize, previousOffset;
         private bool previousMatched;
 
-        internal void Render(GestureRule rule, GestureSettings settings)
+        internal bool Render(GestureRule rule, GestureSettings settings)
         {
             bool matched = rule != null;
             string label = matched ? rule.Name : "未匹配";
             string accent = matched ? settings.TrailColor : settings.FailColor;
             if (previousText == label && previousSize == settings.HudFontSize &&
                 previousAccent == accent && previousOffset == settings.HudOffset && previousMatched == matched)
-                return;
+            {
+                if (!IsVisibleOverlay || IsDemotedBelowNonTopmost())
+                {
+                    PromoteTopMost(true);
+                    return true;
+                }
+                return false;
+            }
             Rectangle screen = Screen.PrimaryScreen.Bounds;
             using (Bitmap image = DrawHud(label, null, matched, accent, settings.HudFontSize, screen.Width))
             {
@@ -36,6 +43,7 @@ namespace Lite2alls.App
             previousSize = settings.HudFontSize;
             previousOffset = settings.HudOffset;
             previousMatched = matched;
+            return true;
         }
 
         public override void Hide()

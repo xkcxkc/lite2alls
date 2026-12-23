@@ -57,9 +57,41 @@ namespace Lite2alls.App
 
         private Rectangle lastInk;
 
-        protected void PaintFrame(Rectangle area, Action<Graphics> render, Rectangle? ink = null)
+        internal bool IsVisibleOverlay
         {
-            if (area.Width <= 0 || area.Height <= 0) { Hide(); return; }
+            get { return visible && Handle != IntPtr.Zero && Win32Interop.IsWindowVisible(Handle); }
+        }
+
+        internal bool IsDemotedBelowNonTopmost()
+        {
+            if (Handle == IntPtr.Zero) return true;
+            if ((unchecked((uint)Win32Interop.GetWindowLong(Handle, Win32Interop.GWL_EXSTYLE)) &
+                Win32Interop.WS_EX_TOPMOST) == 0) return true;
+
+            // 置顶标志可能仍在，检查实际 Z 序并限制遍历次数。
+            IntPtr prev = Win32Interop.GetWindow(Handle, Win32Interop.GW_HWNDPREV);
+            for (int i = 0; i < 512 && prev != IntPtr.Zero; i++)
+            {
+                if (Win32Interop.IsWindowVisible(prev) &&
+                    (unchecked((uint)Win32Interop.GetWindowLong(prev, Win32Interop.GWL_EXSTYLE)) &
+                    Win32Interop.WS_EX_TOPMOST) == 0) return true;
+                prev = Win32Interop.GetWindow(prev, Win32Interop.GW_HWNDPREV);
+            }
+            return false;
+        }
+
+        internal void PromoteTopMost(bool show)
+        {
+            if (Handle == IntPtr.Zero) return;
+            const uint common = 0x0001u | 0x0002u | 0x0010u | 0x0200u;
+            // 先撤销可能失真的置顶状态，再恢复置顶，全程不激活窗口。
+            Win32Interop.SetWindowPos(Handle, new IntPtr(-2), 0, 0, 0, 0, common);
+            Win32Interop.SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, show ? (common | 0x0040u) : common);
+        }
+
+        protected bool PaintFrame(Rectangle area, Action<Graphics> render, Rectangle? ink = null)
+        {
+            if (area.Width <= 0 || area.Height <= 0) { Hide(); return false; }
             Size size = area.Size;
             Allocate(size);
             using (Graphics g = Graphics.FromImage(surface))
@@ -83,8 +115,11 @@ namespace Lite2alls.App
             uint blend = 0x01FF0000;
             if (!Win32Interop.UpdateLayeredWindow(Handle, IntPtr.Zero, ref dest, ref size,
                 dc, ref src, 0, ref blend, 2)) throw new Win32Exception();
-            if (!visible) Win32Interop.ShowLayer(Handle, 4);
+            bool needShow = !visible || !Win32Interop.IsWindowVisible(Handle);
+            bool promoted = needShow || IsDemotedBelowNonTopmost();
+            if (promoted) PromoteTopMost(true);
             visible = true;
+            return promoted;
         }
 
         private void Release()
@@ -100,7 +135,8 @@ namespace Lite2alls.App
 
         public virtual void Hide()
         {
-            if (visible) Win32Interop.ShowLayer(Handle, 0);
+            if (visible || (Handle != IntPtr.Zero && Win32Interop.IsWindowVisible(Handle)))
+                Win32Interop.ShowLayer(Handle, 0);
             visible = false;
             Release();
         }
@@ -135,9 +171,9 @@ namespace Lite2alls.App
             }
         }
 
-        internal void Render(IList<PointF> raw, GestureSettings settings, bool matched)
+        internal bool Render(IList<PointF> raw, GestureSettings settings, bool matched)
         {
-            if (raw.Count < 2) return;
+            if (raw.Count < 2) return false;
             float width = (float)settings.TrailWidth;
             Color color = ParseColor(matched ? settings.TrailColor : settings.FailColor, matched);
             // 仅过滤显示用的点，识别器仍使用原始轨迹。坐标允许位于主屏左侧或上方。
@@ -154,7 +190,7 @@ namespace Lite2alls.App
                 right = Math.Max(right, p.X);
                 bottom = Math.Max(bottom, p.Y);
             }
-            if (points.Count < 2) { Hide(); return; }
+            if (points.Count < 2) { Hide(); return false; }
             int pad = (int)Math.Ceiling(width * 6 + 8);
             Rectangle area = SystemInformation.VirtualScreen;
             Rectangle ink = Rectangle.FromLTRB((int)left - pad, (int)top - pad, (int)right + pad, (int)bottom + pad);
@@ -177,7 +213,7 @@ namespace Lite2alls.App
                     prev = next;
                 }
                 path.AddLine(prev, end);
-                PaintFrame(area, g => {
+                return PaintFrame(area, g => {
                     g.TranslateTransform(-area.X, -area.Y);
                     Stroke(g, path, Color.FromArgb(18, color), width * 3 + 5);
                     Stroke(g, path, Color.FromArgb(38, color), width * 2 + 2);

@@ -508,7 +508,7 @@ namespace Lite2alls.App
             {
                 case Paint:
                     if (current == null) HideOverlays();
-                    else frame.Start();
+                    else { frame.Start(); UpdateFrame(); }
                     break;
                 case Finish:
                     HideOverlays();
@@ -524,7 +524,7 @@ namespace Lite2alls.App
                         }
                         catch (Exception ex) { app.Report("手势动作异常：" + ex.Message); }
                     }
-                    if (!disposed && current != null) frame.Start();
+                    if (!disposed && current != null) { frame.Start(); UpdateFrame(); }
                     break;
                 case Fault:
                     HideOverlays();
@@ -553,13 +553,20 @@ namespace Lite2alls.App
                 GestureSettings settings = app.State.Gesture;
                 GestureRule rule = DtwRecognizer.Match(stroke.Path, stroke.App, settings);
                 if (stroke != current) return;
-                trail.Render(stroke.Path, settings, rule != null);
-                hud.Render(rule, settings);
+                bool trailPromoted = false;
+                try { trailPromoted = trail.Render(stroke.Path, settings, rule != null); }
+                catch (Exception ex) { trail.Hide(); app.Report("手势轨迹显示异常：" + ex); }
+                try
+                {
+                    bool hudUpdated = hud.Render(rule, settings);
+                    if (!hudUpdated && trailPromoted && hud.IsVisibleOverlay) hud.PromoteTopMost(false);
+                }
+                catch (Exception ex) { hud.Hide(); app.Report("手势提示显示异常：" + ex); }
             }
             catch (Exception ex)
             {
                 HideOverlays();
-                app.Report("手势显示异常：" + ex.Message);
+                app.Report("手势显示异常：" + ex);
             }
         }
 
