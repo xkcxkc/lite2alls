@@ -18,6 +18,7 @@ namespace Lite2alls.Core
         private readonly Comparison<string> comparer;
         private readonly List<string> files = new List<string>();
         private bool directoryMode;
+        private bool customOrder;
         private string currentDir;
         private int currentIndex = -1;
         private SiblingNavInfo current;
@@ -105,15 +106,77 @@ namespace Lite2alls.Core
             };
         }
 
+        private static string NormalizeEntryPath(string path, bool isDirectory)
+        {
+            string full = Path.GetFullPath(path);
+            return isDirectory && full.Length > Path.GetPathRoot(full).Length ? full.TrimEnd('\\', '/') : full;
+        }
+
+        public SiblingNavInfo SyncWithOrderedPaths(string currentPath, bool isDirectory, IList<string> orderedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(currentPath)) { Clear(); return null; }
+            string full;
+            try { full = NormalizeEntryPath(currentPath, isDirectory); }
+            catch (Exception) { Clear(); return null; }
+            if (orderedPaths == null || orderedPaths.Count == 0)
+                return isDirectory ? SyncToDirectory(full) : SyncToFile(full);
+
+            var list = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int idx = -1;
+            foreach (string path in orderedPaths)
+            {
+                string p;
+                try
+                {
+                    if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) continue;
+                    p = NormalizeEntryPath(path, isDirectory);
+                }
+                catch (Exception) { continue; }
+                if (!seen.Add(p) || !(isDirectory ? Directory.Exists(p) : File.Exists(p))) continue;
+                bool selected = string.Equals(full, p, StringComparison.OrdinalIgnoreCase);
+                if (!isDirectory && !selected && Path.GetFileName(p).StartsWith("~$", StringComparison.Ordinal))
+                    continue;
+                if (selected) idx = list.Count;
+                list.Add(p);
+            }
+            if (idx < 0) return isDirectory ? SyncToDirectory(full) : SyncToFile(full);
+            files.Clear();
+            files.AddRange(list);
+            directoryMode = isDirectory;
+            currentDir = Path.GetDirectoryName(full);
+            currentIndex = idx;
+            customOrder = true;
+            UpdateInfo();
+            return current;
+        }
+
+        public bool TrySelectExisting(string fullPath, bool isDirectory, out SiblingNavInfo nav)
+        {
+            nav = null;
+            if (!customOrder || directoryMode != isDirectory || files.Count == 0 || string.IsNullOrWhiteSpace(fullPath))
+                return false;
+            string full;
+            try { full = NormalizeEntryPath(fullPath, isDirectory); }
+            catch (Exception) { return false; }
+            int i = files.FindIndex(p => string.Equals(p, full, StringComparison.OrdinalIgnoreCase));
+            if (i < 0) return false;
+            currentIndex = i;
+            UpdateInfo();
+            nav = current;
+            return true;
+        }
+
         public SiblingNavInfo SyncToDirectory(string folderPath)
         {
+            customOrder = false;
             if (string.IsNullOrWhiteSpace(folderPath))
             {
                 Clear();
                 return null;
             }
             string full;
-            try { full = Path.GetFullPath(folderPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar); }
+            try { full = NormalizeEntryPath(folderPath, true); }
             catch (Exception) { Clear(); return null; }
             DirectoryInfo parent = null;
             try { parent = Directory.GetParent(full); }
@@ -172,6 +235,7 @@ namespace Lite2alls.Core
 
         public SiblingNavInfo SyncToFile(string fullPath)
         {
+            customOrder = false;
             directoryMode = false;
             if (string.IsNullOrWhiteSpace(fullPath))
             {
@@ -254,7 +318,7 @@ namespace Lite2alls.Core
 
         public string Step(int delta)
         {
-            if (delta == 0 || files.Count <= 1 || currentIndex < 0) return null;
+            if (delta == 0 || (!customOrder && files.Count <= 1) || currentIndex < 0) return null;
             int step = delta > 0 ? 1 : -1;
             string currentFile = files[currentIndex];
             int next = currentIndex + step;
@@ -272,6 +336,17 @@ namespace Lite2alls.Core
                 if (step < 0) next--;
             }
             bool currentExists = directoryMode ? Directory.Exists(currentFile) : File.Exists(currentFile);
+            if (customOrder)
+            {
+                if (!currentExists)
+                {
+                    files.RemoveAt(currentIndex);
+                    if (files.Count == 0) { Clear(); return null; }
+                    currentIndex = Math.Min(currentIndex, files.Count - 1);
+                }
+                UpdateInfo();
+                return null;
+            }
             if (currentExists)
             {
                 if (directoryMode) SyncToDirectory(currentFile);
@@ -292,6 +367,7 @@ namespace Lite2alls.Core
 
         public void Clear()
         {
+            customOrder = false;
             files.Clear();
             directoryMode = false;
             currentDir = null;

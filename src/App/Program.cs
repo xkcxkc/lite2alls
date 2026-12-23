@@ -165,8 +165,24 @@ namespace Lite2alls.App
             }
         }
 
+        private static void TestExplorerSelectionSync()
+        {
+            Check(ExplorerSelectionService.SameDirectory(@"C:\Windows\", @"c:\WINDOWS") &&
+                ExplorerSelectionService.SameDirectory(@"C:\", "c:/") &&
+                !ExplorerSelectionService.SameDirectory(@"C:\Windows", @"C:\Windows\System32"), "快览目录匹配");
+            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            string common = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+            Check(ExplorerSelectionService.IsDesktopPath(Path.Combine(desktop, "user.txt")), "快览用户桌面");
+            Check(ExplorerSelectionService.IsDesktopPath(Path.Combine(common, "public.txt")), "快览公共桌面");
+            Check(!ExplorerSelectionService.IsDesktopPath(Path.Combine(Path.GetTempPath(), "temp.txt")), "快览排除临时目录");
+            Check(!ExplorerSelectionService.SelectPathInExplorer(IntPtr.Zero, false, @"C:\Windows\notepad.exe"), "快览拒绝空窗口");
+            Check(ExplorerSelectionService.OnShellThread(() => Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+                .GetAwaiter().GetResult(), "快览 Shell STA 线程");
+        }
+
         private static void Test(AppPaths paths)
         {
+            TestExplorerSelectionSync();
             TestGestureOverlayZOrder();
             var state = DefaultStateFactory.CreateDefault();
             var match = DtwRecognizer.Match(new[] { new Point(100, 0), new Point(50, 0), Point.Empty }, "*", state.Gesture);

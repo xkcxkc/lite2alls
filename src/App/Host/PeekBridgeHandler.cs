@@ -174,7 +174,7 @@ namespace Lite2alls.App
             return data;
         }
 
-        internal async Task<PreviewPayload> Preview(string path, string wordMode = null)
+        internal async Task<PreviewPayload> Preview(string path, string wordMode = null, IList<string> orderedSiblings = null, bool keepOrder = false)
         {
             string mode = Mode(wordMode ?? host.Settings.WordPreviewMode);
             string full = Path.GetFullPath(path);
@@ -183,17 +183,19 @@ namespace Lite2alls.App
             CancelStats();
             PreviewPayload data = await Task.Run(delegate { return Load(full, mode, limit); });
             if (generation != version) throw new OperationCanceledException();
-            if (data.metadata.Kind != PreviewKind.Folder)
+            bool isFolder = data.metadata.Kind == PreviewKind.Folder;
+            if (!isFolder)
             {
                 data.token = files.Issue(full);
                 data.url = (data.metadata.Kind == PreviewKind.Html ? "/__html?token=" : "/__file?token=") + data.token;
-                data.nav = navigator.SyncToFile(full);
             }
-            else
-            {
-                files.Revoke();
-                data.nav = navigator.SyncToDirectory(full);
-            }
+            else files.Revoke();
+            SiblingNavInfo nav = null;
+            if (orderedSiblings != null && orderedSiblings.Count > 0)
+                nav = navigator.SyncWithOrderedPaths(full, isFolder, orderedSiblings);
+            else if (!keepOrder || !navigator.TrySelectExisting(full, isFolder, out nav))
+                nav = isFolder ? navigator.SyncToDirectory(full) : navigator.SyncToFile(full);
+            data.nav = nav;
             host.ResetOffice();
             if (generation != version) throw new OperationCanceledException();
             Current = data;
@@ -300,7 +302,7 @@ namespace Lite2alls.App
                 case "previewPath": return await Preview(Str(p, "path"), p.ContainsKey("wordMode") ? Str(p, "wordMode") : null);
                 case "setWordPreviewMode":
                     if (Current == null || Current.metadata.Kind != PreviewKind.WordDocx) throw new ArgumentException("需要 DOCX");
-                    return await Preview(Current.metadata.FullPath, Str(p, "mode"));
+                    return await Preview(Current.metadata.FullPath, Str(p, "mode"), keepOrder: true);
                 case "loadMoreText":
                     string token = Str(p, "token");
                     string source = files.Resolve(token);

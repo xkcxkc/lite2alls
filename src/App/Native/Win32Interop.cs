@@ -243,6 +243,10 @@ namespace Lite2alls.App
         [DllImport("user32.dll")]
         internal static extern bool IsWindowVisible(IntPtr hwnd);
         [DllImport("user32.dll")]
+        internal static extern bool IsWindow(IntPtr hwnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        internal static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string className, string windowTitle);
+        [DllImport("user32.dll")]
         internal static extern IntPtr GetWindow(IntPtr hwnd, uint cmd);
         [DllImport("dwmapi.dll")]
         internal static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out WindowBounds rect, int cbAttribute);

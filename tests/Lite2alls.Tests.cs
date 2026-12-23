@@ -774,6 +774,50 @@ internal static class Lite2allsTests
                 Check(nav.Step(1) == null, "子目录末项应停止");
             });
 
+            Test("同目录跟随资源管理器排序切换 SiblingNavigator", delegate
+            {
+                string dir = Directory.CreateDirectory(Path.Combine(root, "ordered")).FullName;
+                string a = Path.Combine(dir, "a.txt"), b = Path.Combine(dir, "b.txt"), c = Path.Combine(dir, "c.txt");
+                string temp = Path.Combine(dir, "~$temp.docx");
+                foreach (string path in new[] { a, b, c, temp }) File.WriteAllBytes(path, new byte[0]);
+                string da = Directory.CreateDirectory(Path.Combine(dir, "dirA")).FullName;
+                string db = Directory.CreateDirectory(Path.Combine(dir, "dirB")).FullName;
+                string dc = Directory.CreateDirectory(Path.Combine(dir, "dirC")).FullName;
+                var nav = new SiblingNavigator();
+                SiblingNavInfo info;
+                Equal(3, nav.SyncWithOrderedPaths(c, false, new[] { c, temp, da, null, " ", "a.txt", a, a.ToUpperInvariant(), b }).Total);
+                Equal(a, nav.Step(1));
+                Equal(b, nav.Step(1));
+                Check(nav.TrySelectExisting(a, false, out info) && info.Index == 1, "重选应保留视图顺序");
+                Equal(c, nav.Step(-1));
+                File.Delete(a);
+                Equal(b, nav.Step(1));
+                Check(nav.Step(1) == null && nav.Current.Total == 2, "删除中间项后在末尾停止");
+                Equal(c, nav.Step(-1));
+                File.WriteAllBytes(a, new byte[0]);
+                nav.SyncWithOrderedPaths(b, false, new[] { c, b, a });
+                File.Delete(a);
+                Check(nav.Step(1) == null && nav.Current.Index == 1, "跳过已删除末项后保留位置");
+                Equal(c, nav.Step(-1));
+                File.WriteAllBytes(a, new byte[0]);
+                Equal(2, nav.SyncWithOrderedPaths(temp, false, new[] { temp, c }).Total);
+                Equal(0, nav.SyncWithOrderedPaths(a, false, new string[0]).Index);
+                Equal(b, nav.Step(1));
+                Check(!nav.TrySelectExisting(b, false, out info), "回退应清除视图顺序");
+                Equal(2, nav.SyncWithOrderedPaths(c, false, new[] { b, a }).Index);
+                Equal(b, nav.Step(-1));
+
+                Equal(3, nav.SyncWithOrderedPaths(dc + "\\", true, new[] { dc, da + "/", b, db }).Total);
+                Equal(da, nav.Step(1));
+                Equal(db, nav.Step(1));
+                string shared = Path.Combine(da, "shared.txt");
+                File.WriteAllBytes(shared, new byte[0]);
+                nav.SyncWithOrderedPaths(c, false, new[] { c, shared, a });
+                Equal(shared, nav.Step(1));
+                Check(nav.TrySelectExisting(shared, false, out info), "合并桌面应允许跨目录重选");
+                Equal(a, nav.Step(1));
+            });
+
             Test("内容自适应窗口尺寸 WindowSizePlanner", delegate
             {
                 var area = new Rectangle(0, 0, 1920, 1040);

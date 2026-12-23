@@ -70,7 +70,7 @@ export function settingsView(ctx) {
   const {rail,toolbar,content,$,state,signal}=ctx;
   const {Gesture:g,Glass:glass,Peek:peek,Search:search}=state;
   const update=state.Update||{AutoCheck:true,MirrorPrefix:''};
-  const appVer=ctx.version||'1.2.4';
+  const appVer=ctx.version||'1.2.5';
   const privilege=ctx.elevated?'当前：管理员权限（支持在管理员窗口内使用手势）':
     '当前：标准用户（如需在管理员权限客户端如部分游戏客户端内使用手势，可提权重启）';
   toolbar.innerHTML='<h1>偏好设置</h1><span class="subtitle">Lite2alls</span><span class="spacer"></span><small>'+(preview?'本地预览':'更改自动保存')+'</small>';

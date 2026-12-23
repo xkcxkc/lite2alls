@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -26,6 +27,12 @@ namespace Lite2alls.App
         private readonly AppPaths paths;
         private readonly OfficeOverlayForm overlay;
         private readonly ExplorerSelectionService selection = new ExplorerSelectionService();
+        private IntPtr syncExplorerHwnd;
+        private bool syncIsDesktop;
+        private volatile int syncSeq;
+        private string pendingSyncPath;
+        private readonly Timer syncTimer = new Timer { Interval = 45 };
+        private readonly object syncGate = new object();
         private readonly KeyboardHookService hook;
         private readonly Icon appIcon;
         private bool closing, dragging, resizing, stepping, userResizedThisSession, maximized;
@@ -40,6 +47,7 @@ namespace Lite2alls.App
             paths = controller.Paths;
             Resources = new Lite2allsResources(paths, ScreenBackdrop);
             bridge = new PeekBridgeHandler(this, paths);
+            syncTimer.Tick += delegate { FlushExplorerSync(); };
             Text = "Lite2alls 快览";
             appIcon = W.LoadAppWindowIcon();
             if (appIcon != null) Icon = appIcon;
@@ -378,8 +386,58 @@ namespace Lite2alls.App
             }
         }
 
+        private void SetExplorerSyncSource(IntPtr hwnd, bool isDesktop)
+        {
+            syncTimer.Stop();
+            pendingSyncPath = null;
+            syncSeq++;
+            syncExplorerHwnd = hwnd;
+            syncIsDesktop = isDesktop;
+        }
+
+        private void ClearExplorerSync(bool flushPending)
+        {
+            if (flushPending && pendingSyncPath != null && syncExplorerHwnd != IntPtr.Zero)
+            {
+                FlushExplorerSync();
+                syncExplorerHwnd = IntPtr.Zero;
+                syncIsDesktop = false;
+            }
+            else SetExplorerSyncSource(IntPtr.Zero, false);
+        }
+
+        private void ScheduleExplorerSync(string fullPath)
+        {
+            if (closing || Screenshot || syncExplorerHwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(fullPath)) return;
+            pendingSyncPath = fullPath;
+            syncTimer.Stop();
+            syncTimer.Start();
+        }
+
+        private async void FlushExplorerSync()
+        {
+            syncTimer.Stop();
+            string path = pendingSyncPath;
+            pendingSyncPath = null;
+            IntPtr hwnd = syncExplorerHwnd;
+            bool desk = syncIsDesktop;
+            if (hwnd == IntPtr.Zero || string.IsNullOrWhiteSpace(path)) return;
+            int seq = ++syncSeq;
+            try
+            {
+                await ExplorerSelectionService.OnShellThread(delegate
+                {
+                    // 仅串行化后台写入，避免慢速 Shell 调用覆盖后续选择。
+                    lock (syncGate)
+                        return seq == syncSeq && !closing && ExplorerSelectionService.SelectPathInExplorer(hwnd, desk, path);
+                });
+            }
+            catch (Exception ex) { bridge.Log(ex.Message); }
+        }
+
         internal void HidePeek()
         {
+            ClearExplorerSync(true);
             commandVersion++;
             dragging = false;
             resizing = false;
@@ -437,21 +495,25 @@ namespace Lite2alls.App
             if (closing || !Visible) return false;
             string next = bridge.StepSiblingPath(delta);
             if (next == null) return false;
-            await OpenAsync(next);
+            await OpenAsync(next, null, true);
+            if (!closing && Visible && bridge.Current != null &&
+                string.Equals(bridge.Current.metadata.FullPath, Path.GetFullPath(next), StringComparison.OrdinalIgnoreCase))
+                ScheduleExplorerSync(bridge.Current.metadata.FullPath);
             return true;
         }
 
         internal async void OpenFile(string path)
         {
+            ClearExplorerSync(false);
             await OpenAsync(path);
         }
 
-        internal async Task OpenAsync(string path)
+        internal async Task OpenAsync(string path, IList<string> orderedSiblings = null, bool keepOrder = false)
         {
             int id = ++commandVersion;
             try
             {
-                PreviewPayload data = await bridge.Preview(path);
+                PreviewPayload data = await bridge.Preview(path, null, orderedSiblings, keepOrder);
                 if (closing || commandVersion != id) return;
                 Rectangle area = Visible ? Screen.FromHandle(Handle).WorkingArea : Screen.FromPoint(Cursor.Position).WorkingArea;
                 if (Visible && Settings.AutoSizeByContent && !userResizedThisSession)
@@ -478,11 +540,13 @@ namespace Lite2alls.App
                 IntPtr explorerFg;
                 if (ExplorerSelectionService.IsExplorerOrDesktopForeground(out explorerFg, out desktop))
                 {
-                    string path = await Task.Run(delegate { return selection.GetSelectedPath(explorerFg, desktop); });
-                    if (path != null && id == commandVersion)
+                    var ctx = await ExplorerSelectionService.OnShellThread(() => selection.GetSelectionContext(explorerFg, desktop, false));
+                    if (closing || id != commandVersion) return;
+                    if (ctx != null)
                     {
+                        SetExplorerSyncSource(explorerFg, desktop);
                         userResizedThisSession = false;
-                        await OpenAsync(path);
+                        await OpenAsync(ctx.SelectedPath, ctx.OrderedPaths, false);
                         return;
                     }
                 }
@@ -502,14 +566,12 @@ namespace Lite2alls.App
             {
                 if (action == 1 || action == 2)
                 {
-                    string path = await Task.Run(delegate
-                    {
-                        return selection.ConfirmFocus(fg) ? selection.GetSelectedPath(fg, action == 2) : null;
-                    });
-                    if (path != null && id == commandVersion && W.GetForegroundWindow() == fg &&
+                    var ctx = await ExplorerSelectionService.OnShellThread(() => selection.GetSelectionContext(fg, action == 2, true));
+                    if (ctx != null && id == commandVersion && W.GetForegroundWindow() == fg &&
                         ExplorerSelectionService.IsInFileListSafeToTrigger(fg))
                     {
-                        string full = Path.GetFullPath(path);
+                        string full = Path.GetFullPath(ctx.SelectedPath);
+                        SetExplorerSyncSource(fg, action == 2);
                         if (Visible && bridge.Current != null &&
                             string.Equals(bridge.Current.metadata.FullPath, full, StringComparison.OrdinalIgnoreCase))
                         {
@@ -518,7 +580,7 @@ namespace Lite2alls.App
                         else
                         {
                             userResizedThisSession = false;
-                            await OpenAsync(full);
+                            await OpenAsync(full, ctx.OrderedPaths, false);
                         }
                     }
                 }
@@ -590,6 +652,8 @@ namespace Lite2alls.App
                 return;
             }
             closing = true;
+            syncTimer.Stop();
+            syncTimer.Dispose();
             commandVersion++;
             bridge.Clear();
             if (hook != null)
