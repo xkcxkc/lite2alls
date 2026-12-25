@@ -7,8 +7,6 @@ export class GlassEngine {
     this.report = report;
     this.seq = -1;
     this.light = .7;
-    this.mouse = [-500, -500];
-    this.target = this.mouse.slice();
     this.pending = Promise.resolve();
     canvas.addEventListener('webglcontextlost', e => {
       e.preventDefault();
@@ -19,11 +17,6 @@ export class GlassEngine {
       this.load(this.frame);
     });
     window.addEventListener('resize', () => this.resize());
-    window.addEventListener('pointermove', e => {
-      if (!this.active || this.settings.LowMemoryMode) return;
-      this.target = [e.clientX * devicePixelRatio, e.clientY * devicePixelRatio];
-      this.schedule();
-    });
     this.resize();
   }
 
@@ -64,7 +57,6 @@ export class GlassEngine {
     this.u = {
       desk: gl.getUniformLocation(program, 'uDesk'),
       size: gl.getUniformLocation(program, 'uSize'),
-      mouse: gl.getUniformLocation(program, 'uMouse'),
       radius: gl.getUniformLocation(program, 'uRadius'),
       blur: gl.getUniformLocation(program, 'uBlur'),
       refract: gl.getUniformLocation(program, 'uRefraction'),
@@ -134,6 +126,9 @@ export class GlassEngine {
       this.active = true;
       this.light = frame.luminance;
       this.apply(this.settings);
+      // 隐藏窗口中的首帧也直接绘制。
+      if (this.raf) cancelAnimationFrame(this.raf);
+      this.raf = 0;
       this.draw();
       html.dataset.gpu = 'true';
       html.style.removeProperty('--frame');
@@ -154,15 +149,7 @@ export class GlassEngine {
     this.raf = requestAnimationFrame(() => {
       this.raf = 0;
       if (!this.active) return;
-      let moving = false;
-      this.mouse = this.mouse.map((x,i) => {
-        const delta = this.target[i] - x;
-        if (Math.abs(delta) < .75) return this.target[i];
-        moving = true;
-        return x + delta * .19;
-      });
       this.draw();
-      if (moving) this.schedule();
     });
   }
 
@@ -171,7 +158,6 @@ export class GlassEngine {
     gl.viewport(0,0,w,h);
     gl.uniform1i(u.desk,0);
     gl.uniform2f(u.size,w,h);
-    gl.uniform2fv(u.mouse,this.mouse);
     gl.uniform1f(u.radius,Math.min(g.CornerRadius * devicePixelRatio,Math.max(0,Math.min(w,h)/2)));
     gl.uniform1f(u.blur,g.BlurRadius);
     gl.uniform1f(u.refract,g.RefractionStrength);

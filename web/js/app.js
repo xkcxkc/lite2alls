@@ -115,8 +115,11 @@ document.addEventListener('pointerdown',e=>{
 });
 window.addEventListener('blur',()=>{ closeMenu(); tip.hidden=true; });
 window.addEventListener('scroll',()=>{ tip.hidden=true; },true);
-function hide(){
-  if (!preview) return rpc('hideWindow');
+async function hide(){
+  if (!preview) {
+    await flush();
+    return rpc('hideWindow');
+  }
   toast('预览模式 · 窗口保持打开');
 }
 
@@ -215,6 +218,10 @@ function redraw() {
   toolbar.append(close);
 }
 function show(view) {
+  if (view === 'launcher' && ctx.settingsOnly) {
+    Promise.resolve(flush()).then(() => rpc('openLauncher').catch(()=>{}));
+    return;
+  }
   if(!Object.hasOwn(views,view) || !ctx.state) return;
   const changed = ctx.view !== view;
   ctx.view = shell.dataset.view = view;
@@ -234,6 +241,7 @@ async function loadState(first=false) {
     if(old && JSON.stringify(old[key])===JSON.stringify(data.state[key])) data.state[key]=old[key];
   }
   ctx.state = data.state;
+  ctx.settingsOnly = !!data.settingsOnly;
   ctx.conflicts = data.conflicts || [];
   ctx.captureExcluded = data.captureExcluded;
   ctx.elevated = !!data.elevated;
@@ -242,7 +250,7 @@ async function loadState(first=false) {
   html.toggleAttribute('data-preview',preview);
   appearance();
   if (data.backdrop) engine.load(data.backdrop);
-  if (first || !old) show(Object.hasOwn(views,data.view)?data.view:'launcher');
+  if (first || !old) show(Object.hasOwn(views,data.view)?data.view:(ctx.settingsOnly?'settings':'launcher'));
   else if (ctx.view==='launcher' && old.Launcher!==ctx.state.Launcher) redraw();
   else if (ctx.view==='gestures' && old.Gesture!==ctx.state.Gesture) redraw();
   else if (ctx.view==='settings' && Object.keys(saves).some(k=>old[k]!==ctx.state[k])) {
@@ -282,6 +290,7 @@ window.addEventListener('keydown',e=>{
     return;
   }
   if(e.ctrlKey && e.key.toLowerCase()==='f'){
+    if (ctx.settingsOnly) return;
     e.preventDefault();
     if(ctx.view!=='launcher') show('launcher');
     $('#query').select();
@@ -293,6 +302,7 @@ window.addEventListener('keydown',e=>{
 
 async function settle() {
   await Promise.all([engine.pending,document.fonts.ready,...Array.from(document.images,img=>img.decode().catch(()=>{}))]);
+  if (ctx.settingsOnly && document.hidden) return;
   await nextFrame();
   await Promise.allSettled(document.getAnimations().filter(a=>a.effect?.getTiming().iterations!==Infinity).map(a=>a.finished));
   await engine.pending;
@@ -313,9 +323,10 @@ window.__lite2allsSetView = async ({view,material,query,anchor}={})=>{
 async function init(){
   try {
     await loadState(true);
-    if(!engine.frame) engine.load(await rpc('refreshBackdrop').catch(()=>null));
+    if(!engine.frame && !ctx.settingsOnly) engine.load(await rpc('refreshBackdrop').catch(()=>null));
     await settle();
     window.__lite2allsReady=true;
+    if(ctx.settingsOnly) rpc('uiReady').catch(()=>{});
   } catch(err) {
     content.innerHTML=`<div class="empty"><h2>无法加载工作区</h2>${esc(err.message)}<button>重试</button></div>`;
     content.querySelector('button').onclick=()=>location.reload();

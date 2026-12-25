@@ -3,11 +3,11 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Foundation::{CloseHandle, COLORREF, GlobalFree, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
-    SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW,
+    MonitorFromPoint, MonitorFromWindow, SetWindowRgn, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -39,14 +39,16 @@ use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
     ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetAncestor, GetClassNameW, GetCursorPos, GetDesktopWindow,
-    GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowPos,
-    WindowFromPoint, ASFW_ANY, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_SHOWNORMAL,
+    AllowSetForegroundWindow, BringWindowToTop, GetAncestor, GetClassNameW, GetClientRect,
+    GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetSystemMetrics,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    SetForegroundWindow, SetWindowPos, WindowFromPoint, ASFW_ANY, GA_ROOT, GA_ROOTOWNER,
+    GWL_EXSTYLE, GWL_STYLE, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNORMAL,
 };
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 
 pub const CF_UNICODETEXT: u32 = 13;
 
@@ -89,8 +91,98 @@ pub fn get_dpi_for_window(hwnd: HWND) -> u32 {
     }
 }
 
+pub fn get_dpi_for_point(pt: POINT) -> u32 {
+    unsafe {
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 96u32;
+        let mut dy = 96u32;
+        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
+            dx
+        } else {
+            96
+        }
+    }
+}
+
+pub fn get_scale_factor_for_point(pt: POINT) -> f64 {
+    get_dpi_for_point(pt) as f64 / 96.0
+}
+
 pub fn get_scale_factor(hwnd: HWND) -> f64 {
     get_dpi_for_window(hwnd) as f64 / 96.0
+}
+
+pub fn owns_window(owner: HWND, candidate: HWND) -> bool {
+    if owner.0.is_null() || candidate.0.is_null() {
+        return false;
+    }
+    unsafe { candidate == owner || GetAncestor(candidate, GA_ROOTOWNER) == owner }
+}
+
+pub fn dwm_flush() {
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
+pub fn neutral_bg_rgb(appearance: &str) -> (u8, u8, u8) {
+    if appearance == "dark" {
+        (24, 31, 44)
+    } else {
+        (236, 241, 248)
+    }
+}
+
+pub fn neutral_search_bg_rgb(appearance: &str) -> (u8, u8, u8) {
+    if appearance == "dark" {
+        (28, 35, 48)
+    } else {
+        (237, 242, 249)
+    }
+}
+
+pub fn paint_solid_background(hwnd: HWND, hdc: HDC, rgb: (u8, u8, u8)) {
+    unsafe {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_ok() {
+            let colorref = COLORREF((rgb.0 as u32) | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16));
+            let brush = CreateSolidBrush(colorref);
+            if !brush.is_invalid() {
+                let _ = FillRect(hdc, &rc, brush);
+                let _ = DeleteObject(brush);
+            }
+        }
+    }
+}
+
+pub fn bring_to_front(hwnd: HWND, keep_topmost: bool) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        allow_set_foreground();
+        let fg = GetForegroundWindow();
+        let fg_thread = if !fg.0.is_null() {
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid))
+        } else {
+            0
+        };
+        let my_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0 && fg_thread != my_thread && AttachThreadInput(fg_thread, my_thread, true).as_bool();
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(hwnd, HWND(-1isize as *mut c_void), 0, 0, 0, 0, flags);
+        if !keep_topmost {
+            let _ = SetWindowPos(hwnd, HWND(-2isize as *mut c_void), 0, 0, 0, 0, flags);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        let _ = SetActiveWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(fg_thread, my_thread, false);
+        }
+        ok
+    }
 }
 
 pub fn virtual_screen_rect() -> RECT {
@@ -214,7 +306,13 @@ pub fn set_rounded_region(hwnd: HWND, width: i32, height: i32, radius_px: i32) {
             let _ = SetWindowRgn(hwnd, None, true);
             return;
         }
-        let d = (radius_px * 2).min(width).min(height);
+        let inset = if radius_px >= 4 { (radius_px / 2).min(3) } else { 0 };
+        let r = (radius_px - inset).max(0);
+        if r <= 0 {
+            let _ = SetWindowRgn(hwnd, None, true);
+            return;
+        }
+        let d = (r * 2).min(width).min(height);
         let rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, d, d);
         if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, true) == 0 {
             let _ = DeleteObject(rgn);

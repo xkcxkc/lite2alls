@@ -15,6 +15,7 @@ pub struct ResourceResponse {
     pub reason: &'static str,
     pub headers: String,
     pub body: Vec<u8>,
+    pub file_stream_path: Option<PathBuf>,
 }
 
 impl ResourceResponse {
@@ -27,6 +28,7 @@ impl ResourceResponse {
                 "Content-Type: {content_type}\r\nContent-Length: {len}\r\nCache-Control: no-store\r\n"
             ),
             body: data,
+            file_stream_path: None,
         }
     }
 
@@ -36,6 +38,7 @@ impl ResourceResponse {
             reason: "Not Found",
             headers: "Cache-Control: no-store\r\n".into(),
             body: Vec::new(),
+            file_stream_path: None,
         }
     }
 }
@@ -168,12 +171,14 @@ impl Lite2allsResources {
                 let Some(slice) = self.files.read(&token, range) else {
                     return ResourceResponse::not_found();
                 };
-                let body = if slice.is_paged_full {
-                    self.files.read_all_for_token(&token, 64 * 1024 * 1024)
-                        .map(|(_, b)| b)
-                        .unwrap_or_default()
+                let (body, file_stream_path) = if slice.is_paged_full {
+                    if method == "HEAD" {
+                        (Vec::new(), None)
+                    } else {
+                        (Vec::new(), self.files.resolve(&token))
+                    }
                 } else {
-                    slice.data
+                    (slice.data, None)
                 };
                 let status = slice.status as i32;
                 let reason = match status {
@@ -189,6 +194,7 @@ impl Lite2allsResources {
                     reason,
                     headers,
                     body,
+                    file_stream_path,
                 }
             }
         } else if path == "__backdrop" {
@@ -229,6 +235,7 @@ impl Lite2allsResources {
         resp.headers.push_str("X-Content-Type-Options: nosniff\r\n");
         if method == "HEAD" {
             resp.body.clear();
+            resp.file_stream_path = None;
         }
         resp
     }

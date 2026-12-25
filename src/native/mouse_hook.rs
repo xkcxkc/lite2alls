@@ -14,16 +14,21 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, mouse_event, GetAsyncKeyState, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK, MSLLHOOKSTRUCT, MSG,
-    PM_REMOVE, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEHWHEEL,
-    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+    CallNextHookEx, DispatchMessageW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+    MSLLHOOKSTRUCT, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WH_MOUSE_LL,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
 };
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 
 #[derive(Debug, Clone)]
 pub enum GestureCommand {
@@ -95,6 +100,7 @@ struct HookInner {
     pid_cache: Mutex<HashMap<u32, String>>,
     fg_cached: AtomicIsize,
     search_hwnd: AtomicIsize,
+    settings_sig: Mutex<String>,
     callback: Arc<dyn Fn(GestureCommand) + Send + Sync>,
     pending_finished: Mutex<Vec<Stroke>>,
     pending_clicks: Mutex<Vec<(isize, u64)>>,
@@ -102,6 +108,33 @@ struct HookInner {
 
 static GLOBAL_MOUSE: Mutex<Option<Arc<HookInner>>> = Mutex::new(None);
 static GLOBAL_MOUSE_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn fg_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _time: u32,
+) {
+    let maybe_inner = GLOBAL_MOUSE.lock().ok().and_then(|g| g.clone());
+    if let Some(inner) = maybe_inner {
+        if inner.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let next = hwnd.0 as isize;
+        let prev = inner.fg_cached.swap(next, Ordering::AcqRel);
+        if next != prev {
+            inner.epoch.fetch_add(1, Ordering::Release);
+            if let Ok(mut g) = inner.current.lock() {
+                if g.take().is_some() {
+                    inner.suppress_up.store(true, Ordering::Release);
+                }
+            }
+        }
+    }
+}
 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let hhook = HHOOK(GLOBAL_MOUSE_HOOK.load(Ordering::Acquire) as *mut _);
@@ -175,6 +208,9 @@ fn should_pass_through(inner: &HookInner, pt: POINT, opts: &Options) -> Option<(
         return None;
     }
     let fg = get_foreground_window();
+    // Immediately sync fg_cached on right-button down so the 500ms fallback poll never
+    // mistakes a recent foreground switch for a mid-stroke switch and cancels the gesture.
+    inner.fg_cached.store(fg.0 as isize, Ordering::Release);
     let proc_name = cached_process_name(inner, pid);
     if !proc_name.is_empty() && opts.excluded.contains(&proc_name.to_ascii_lowercase()) {
         return None;
@@ -207,6 +243,11 @@ fn record_event(inner: &HookInner, msg: u32, pt: POINT, time: u32) -> bool {
     let Some(opts) = opts else { return false };
 
     if msg == WM_RBUTTONDOWN {
+        if let Ok(mut g) = inner.current.lock() {
+            if g.take().is_some() {
+                inner.suppress_up.store(true, Ordering::Release);
+            }
+        }
         inner.suppress_up.store(false, Ordering::Release);
         let Some((win, fg, proc_name, is_desk)) = should_pass_through(inner, pt, &opts) else {
             return false;
@@ -400,6 +441,7 @@ impl MouseHookService {
             pid_cache: Mutex::new(HashMap::new()),
             fg_cached: AtomicIsize::new(0),
             search_hwnd: AtomicIsize::new(0),
+            settings_sig: Mutex::new(serde_json::to_string(settings).unwrap_or_default()),
             callback: Arc::new(callback),
             pending_finished: Mutex::new(Vec::new()),
             pending_clicks: Mutex::new(Vec::new()),
@@ -439,6 +481,24 @@ impl MouseHookService {
     }
 
     pub fn refresh_settings(&self, settings: &GestureSettings) {
+        let sig = serde_json::to_string(settings).unwrap_or_default();
+        let changed = self
+            .inner
+            .settings_sig
+            .lock()
+            .ok()
+            .map(|mut prev| {
+                if *prev == sig {
+                    false
+                } else {
+                    *prev = sig;
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if !changed {
+            return;
+        }
         if let Ok(mut g) = self.inner.options.write() {
             *g = Arc::new(Options::from_settings(settings));
         }
@@ -463,6 +523,18 @@ impl MouseHookService {
         let mut trail = TrailOverlayWindow::new();
         let mut hud = GestureHudWindow::new();
         let mut hook = HHOOK::default();
+        let win_event = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(fg_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        inner.fg_cached.store(get_foreground_window().0 as isize, Ordering::Release);
 
         let install = |cur: &mut HHOOK| unsafe {
             if let Ok(next) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), get_module_handle(), 0) {
@@ -614,12 +686,24 @@ impl MouseHookService {
                 last_cursor = cur_pos;
             }
 
-            std::thread::sleep(Duration::from_millis(15));
+            let active_stroke = inner.current.lock().ok().is_some_and(|g| g.is_some());
+            let wait_ms = if active_stroke { 15u32 } else { 250u32 };
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    Some(&[]),
+                    wait_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
         }
 
         trail.hide();
         hud.hide();
         unsafe {
+            if !win_event.is_invalid() {
+                let _ = UnhookWinEvent(win_event);
+            }
             if !hook.0.is_null() {
                 let _ = UnhookWindowsHookEx(hook);
                 GLOBAL_MOUSE_HOOK.store(0, Ordering::Release);

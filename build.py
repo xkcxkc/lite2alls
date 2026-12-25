@@ -6,6 +6,8 @@ Usage:
   python build.py --offline    # Force cargo --offline (requires vendored deps or populated CARGO_HOME)
   python build.py --clean      # Remove build temp dir / target after packaging dist/
 """
+from __future__ import annotations
+
 from pathlib import Path
 import hashlib
 import os
@@ -23,7 +25,12 @@ STEM = f"rust-{VERSION}-{HOST}"
 ARCHIVE = f"{STEM}.tar.xz"
 URL = f"https://static.rust-lang.org/dist/{ARCHIVE}"
 EXPECTED_SHA256 = "426aba97a84cdc1428fd9a2d16c4db82e1d7357be73f89142394c9ae4b660924"
-DEFAULT_BUILD_ROOT = Path(os.environ.get("LITE2ALLS_BUILD_ROOT", HERE / ".build-tmp"))
+_fallback_root = (
+    Path(tempfile.gettempdir()) / "Lite2allsRust-build"
+    if not str(HERE).isascii()
+    else HERE / ".build-tmp"
+)
+DEFAULT_BUILD_ROOT = Path(os.environ.get("LITE2ALLS_BUILD_ROOT", _fallback_root))
 ROOT = DEFAULT_BUILD_ROOT / "toolchain" / STEM
 
 
@@ -93,12 +100,12 @@ def activate_toolchain(root: Path) -> str:
         + os.environ.get("PATH", "")
     )
     os.environ["RUSTC"] = str(bin_path / "rustc.exe")
-    os.environ["CARGO_BUILD_TARGET"] = HOST
-    rust_lld = gnu_bin / "rust-lld.exe"
-    if not rust_lld.is_file():
-        rust_lld = gnu_bin / "gcc-ld" / "ld.lld.exe"
-    if rust_lld.is_file():
-        os.environ["CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"] = str(rust_lld)
+    os.environ.pop("CARGO_BUILD_TARGET", None)
+    os.environ.pop("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", None)
+    self_contained = root / "lib" / "rustlib" / HOST / "lib" / "self-contained"
+    if self_contained.is_dir():
+        flag = f"-C link-self-contained=yes -L {self_contained}"
+        os.environ["RUSTFLAGS"] = flag
     return str(bin_path / "cargo.exe")
 
 
@@ -181,7 +188,12 @@ def main() -> None:
     clean_after = "--clean" in sys.argv
 
     cargo = bootstrap_toolchain(force_portable)
-    os.environ.setdefault("CARGO_TARGET_DIR", str(HERE / "target"))
+    default_target = (
+        DEFAULT_BUILD_ROOT / "target"
+        if not str(HERE).isascii()
+        else HERE / "target"
+    )
+    os.environ.setdefault("CARGO_TARGET_DIR", str(default_target))
     os.environ.setdefault("CARGO_HOME", str(DEFAULT_BUILD_ROOT / "cargo-home"))
 
     run(os.environ.get("RUSTC", "rustc"), "-Vv")

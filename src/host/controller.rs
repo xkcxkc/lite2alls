@@ -1,12 +1,12 @@
 use crate::core::logger::RollingLogger;
 use crate::core::models::AppState;
 use crate::core::paths::AppPaths;
-use crate::core::search_index::CompactFileIndex;
 use crate::core::store::AtomicConfigStore;
 use crate::host::launcher_host::{LauncherCallbacks, LauncherHost};
 use crate::host::peek_host::{PeekCallbacks, PeekHost};
 use crate::host::resources::Lite2allsResources;
 use crate::host::search_host::{SearchCallbacks, SearchHost};
+use crate::host::settings_host::{SettingsCallbacks, SettingsHost};
 use crate::host::tray::{
     TrayIcon, CMD_CHECK_UPDATE, CMD_EXIT, CMD_GESTURES, CMD_QUICK_SEARCH, CMD_RECENT_PEEK,
     CMD_SETTINGS, CMD_SHOW_LAUNCHER, CMD_TOGGLE_GESTURE_PAUSE, CMD_TOGGLE_PEEK_PAUSE,
@@ -19,16 +19,16 @@ use crate::native::keyboard_hook::{
     KeyboardHookService, WM_EXPLORER_TYPE, WM_PEEK_TRIGGER, WM_SEARCH_TRIGGER,
 };
 use crate::native::mouse_hook::{GestureCommand, MouseHookService};
-use crate::native::scanner::DirectoryIndexProvider;
+use crate::native::scanner::{DirectoryIndexProvider, SharedFileIndex};
 use crate::native::updater::ReleaseUpdater;
-use crate::native::win32::{enable_per_monitor_dpi, to_wide_null};
+use crate::native::win32::{enable_per_monitor_dpi, get_window_rect, to_wide_null};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage, SetTimer,
@@ -43,6 +43,8 @@ pub const WM_CTRL_OPEN_PEEK_RECENT: u32 = 0x8000 + 305;
 pub const WM_CTRL_OPEN_SETTINGS: u32 = 0x8000 + 306;
 pub const WM_CTRL_QUIT: u32 = 0x8000 + 307;
 pub const WM_CTRL_OPEN_PREVIEW: u32 = 0x8000 + 308;
+pub const WM_CTRL_STATE_COMMITTED: u32 = 0x8000 + 309;
+const WM_CTRL_HANDOFF_TO_LAUNCHER: u32 = 0x8000 + 310;
 
 const TIMER_MAINTENANCE: usize = 1;
 const TIMER_DIALOG_POLL: usize = 2;
@@ -63,7 +65,9 @@ struct SharedState {
     pending_ipc: Mutex<Vec<Vec<String>>>,
     pending_gestures: Mutex<Vec<GestureCommand>>,
     pending_preview_path: Mutex<Option<String>>,
-    pending_settings_section: Mutex<Option<String>>,
+    pending_settings_route: Mutex<Option<(String, Option<String>)>>,
+    pending_launcher_handoff: Mutex<Option<(RECT, bool, Option<RECT>)>>,
+    pending_state_commit: Mutex<Option<(AppState, AppState)>>,
     kb_hook_paused_peek: Mutex<bool>,
     kb_hook_paused_search: Mutex<bool>,
 }
@@ -91,13 +95,17 @@ impl LauncherCallbacks for CallbacksImpl {
         self.0.state.read().unwrap().clone()
     }
     fn commit_state(&self, mut next: AppState) {
+        let prev = self.0.state.read().unwrap().clone();
         if let Ok(mut g) = self.0.state.write() {
             *g = next.clone();
         }
         if !self.0.preview_mode {
             let _ = self.0.store.lock().unwrap().save(&mut next);
         }
-        self.0.index.reload(next.search);
+        if let Ok(mut pending) = self.0.pending_state_commit.lock() {
+            *pending = Some((prev, next));
+        }
+        self.0.post_main(WM_CTRL_STATE_COMMITTED, 0, 0);
     }
     fn search_index_status(&self) -> Value {
         serde_json::to_value(self.0.index.status()).unwrap_or(Value::Null)
@@ -126,6 +134,12 @@ impl LauncherCallbacks for CallbacksImpl {
     }
     fn open_quick_peek_recent(&self) {
         self.0.post_main(WM_CTRL_OPEN_PEEK_RECENT, 0, 0);
+    }
+    fn open_settings_view(&self, view: &str, anchor: Option<&str>) {
+        if let Ok(mut g) = self.0.pending_settings_route.lock() {
+            *g = Some((view.to_string(), anchor.map(str::to_string)));
+        }
+        self.0.post_main(WM_CTRL_OPEN_SETTINGS, 0, 0);
     }
     fn set_hotkey_recording(&self, active: bool) {
         ACTIVE_CONTROLLER.with(|cell| {
@@ -167,6 +181,95 @@ impl LauncherCallbacks for CallbacksImpl {
     fn is_preview_mode(&self) -> bool {
         self.0.preview_mode
     }
+    fn search_window_handle(&self) -> HWND {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe { (*ptr).search.hwnd }
+            } else {
+                HWND::default()
+            }
+        })
+    }
+    fn is_search_foreground_eligible(&self) -> bool {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe {
+                    let s = &(*ptr).search;
+                    s.visible && !s.compact && s.dialog_hwnd.0.is_null()
+                }
+            } else {
+                false
+            }
+        })
+    }
+    fn on_launcher_activated(&self) {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe {
+                    (*ptr).search.keep_above_launcher();
+                }
+            }
+        });
+    }
+    fn hide_associated_search(&self) {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe {
+                    let s = &mut (*ptr).search;
+                    if s.visible && !s.compact && s.dialog_hwnd.0.is_null() {
+                        s.hide();
+                    }
+                }
+            }
+        });
+    }
+}
+
+impl SettingsCallbacks for CallbacksImpl {
+    fn get_state(&self) -> AppState { LauncherCallbacks::get_state(self) }
+    fn commit_state(&self, next: AppState) { LauncherCallbacks::commit_state(self, next) }
+    fn search_index_status(&self) -> Value { LauncherCallbacks::search_index_status(self) }
+    fn update_status(&self) -> Value { LauncherCallbacks::update_status(self) }
+    fn check_update(&self) -> Value { LauncherCallbacks::check_update(self) }
+    fn apply_update(&self) -> Result<(), String> { LauncherCallbacks::apply_update(self) }
+    fn open_launcher(&self) {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe { (*ptr).launcher.show(Some("launcher"), None); }
+            }
+        });
+    }
+    fn on_settings_ready_handoff(&self) {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe { (*ptr).launcher.hide_for_handoff(); }
+            }
+        });
+    }
+    fn on_settings_handoff_failed(&self) {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe {
+                    let launcher = &mut (*ptr).launcher;
+                    launcher.blur_held = false;
+                    launcher.pending_switch_tab = None;
+                    launcher.invalidate();
+                }
+            }
+        });
+    }
+    fn handoff_to_launcher(&self, rect: RECT, maximized: bool, restore_bounds: Option<RECT>) {
+        *self.0.pending_launcher_handoff.lock().unwrap() = Some((rect, maximized, restore_bounds));
+        self.0.post_main(WM_CTRL_HANDOFF_TO_LAUNCHER, 0, 0);
+    }
+    fn open_quick_search(&self) { LauncherCallbacks::open_quick_search(self) }
+    fn rebuild_search_index(&self) { LauncherCallbacks::rebuild_search_index(self) }
+    fn open_quick_peek_recent(&self) { LauncherCallbacks::open_quick_peek_recent(self) }
+    fn set_hotkey_recording(&self, active: bool) { LauncherCallbacks::set_hotkey_recording(self, active) }
+    fn relaunch_as_admin(&self) { LauncherCallbacks::relaunch_as_admin(self) }
+    fn report(&self, msg: &str) { LauncherCallbacks::report(self, msg) }
+    fn quit(&self) { LauncherCallbacks::quit(self) }
+    fn is_preview_mode(&self) -> bool { self.0.preview_mode }
 }
 
 impl PeekCallbacks for CallbacksImpl {
@@ -177,8 +280,8 @@ impl PeekCallbacks for CallbacksImpl {
         LauncherCallbacks::commit_state(self, next)
     }
     fn open_main_settings(&self, section: &str) {
-        if let Ok(mut g) = self.0.pending_settings_section.lock() {
-            *g = Some(section.to_string());
+        if let Ok(mut g) = self.0.pending_settings_route.lock() {
+            *g = Some(("settings".to_string(), Some(section.to_string())));
         }
         self.0.post_main(WM_CTRL_OPEN_SETTINGS, 0, 0);
     }
@@ -234,7 +337,10 @@ impl SearchCallbacks for CallbacksImpl {
     fn get_state(&self) -> AppState {
         LauncherCallbacks::get_state(self)
     }
-    fn search_snapshot(&self) -> Arc<CompactFileIndex> {
+    fn search_index_status(&self) -> Value {
+        LauncherCallbacks::search_index_status(self)
+    }
+    fn search_snapshot(&self) -> SharedFileIndex {
         self.0.index.snapshot()
     }
     fn rebuild_search_index(&self) {
@@ -267,11 +373,31 @@ impl SearchCallbacks for CallbacksImpl {
     fn is_preview_mode(&self) -> bool {
         self.0.preview_mode
     }
+    fn is_launcher_visible(&self) -> bool {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe { (*ptr).launcher.visible }
+            } else {
+                false
+            }
+        })
+    }
+    fn launcher_window_handle(&self) -> HWND {
+        self.0.main_hwnd()
+    }
+    fn check_launcher_blur(&self) {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                unsafe { (*ptr).launcher.check_blur(); }
+            }
+        });
+    }
 }
 
 struct AppRuntime {
     shared: Arc<SharedState>,
     launcher: LauncherHost,
+    settings: SettingsHost,
     peek: PeekHost,
     search: SearchHost,
     tray: Option<TrayIcon>,
@@ -334,6 +460,23 @@ unsafe extern "system" fn office_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "system" fn settings_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let mut handled = None;
+    ACTIVE_CONTROLLER.with(|cell| {
+        let opt = *cell.borrow();
+        if let Some(ptr) = opt {
+            let rt = &mut *ptr;
+            handled = rt.settings.handle_window_msg(msg, wparam, lparam);
+        }
+    });
+    handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+}
+
 unsafe extern "system" fn search_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -365,6 +508,43 @@ unsafe extern "system" fn search_wnd_proc(
 }
 
 impl AppRuntime {
+    fn ensure_peek_webview(&mut self) {
+        self.peek.ensure_webview(|msg| {
+            ACTIVE_CONTROLLER.with(|c| {
+                if let Some(ptr) = *c.borrow() {
+                    unsafe { (*ptr).peek.handle_rpc(msg); }
+                }
+            });
+        });
+    }
+
+    fn ensure_settings_webview(&mut self) {
+        self.settings.ensure_webview(|msg| {
+            ACTIVE_CONTROLLER.with(|c| {
+                if let Some(ptr) = *c.borrow() {
+                    unsafe { (*ptr).settings.handle_rpc(msg); }
+                }
+            });
+        });
+    }
+
+    fn open_settings(&mut self, view: &str, anchor: Option<&str>) {
+        if self.launcher.visible {
+            let handoff = get_window_rect(self.launcher.hwnd)
+                .map(|rc| (rc, self.launcher.maximized, self.launcher.restore_bounds));
+            self.launcher.blur_held = handoff.is_some();
+            self.settings.show_with_handoff(view, anchor, handoff);
+        } else {
+            self.settings.show(view, anchor);
+        }
+        self.ensure_settings_webview();
+    }
+
+    fn open_peek(&mut self, path: &str) {
+        self.ensure_peek_webview();
+        let _ = self.peek.open_file(path, None, None, false);
+    }
+
     fn handle_peek_trigger(&mut self, command: usize, target_hwnd: HWND) {
         if *self.shared.kb_hook_paused_peek.lock().unwrap() {
             return;
@@ -372,23 +552,11 @@ impl AppRuntime {
         match command {
             0 => self.peek.hide(),
             1 => {
-                self.peek.ensure_webview(|msg| {
-                    ACTIVE_CONTROLLER.with(|c| {
-                        if let Some(ptr) = *c.borrow() {
-                            unsafe { (*ptr).peek.handle_rpc(msg); }
-                        }
-                    });
-                });
+                self.ensure_peek_webview();
                 self.peek.open_from_explorer(target_hwnd, false);
             }
             2 => {
-                self.peek.ensure_webview(|msg| {
-                    ACTIVE_CONTROLLER.with(|c| {
-                        if let Some(ptr) = *c.borrow() {
-                            unsafe { (*ptr).peek.handle_rpc(msg); }
-                        }
-                    });
-                });
+                self.ensure_peek_webview();
                 self.peek.open_from_explorer(target_hwnd, true);
             }
             37 | 38 => {
@@ -401,44 +569,19 @@ impl AppRuntime {
         }
     }
 
-    fn ensure_all_webviews(&mut self) {
-        self.launcher.ensure_webview(|msg| {
-            ACTIVE_CONTROLLER.with(|c| {
-                if let Some(ptr) = *c.borrow() {
-                    unsafe { (*ptr).launcher.handle_rpc(msg); }
-                }
-            });
-        });
-        self.peek.ensure_webview(|msg| {
-            ACTIVE_CONTROLLER.with(|c| {
-                if let Some(ptr) = *c.borrow() {
-                    unsafe { (*ptr).peek.handle_rpc(msg); }
-                }
-            });
-        });
-        self.search.ensure_webview(|msg| {
-            ACTIVE_CONTROLLER.with(|c| {
-                if let Some(ptr) = *c.borrow() {
-                    unsafe { (*ptr).search.handle_rpc(msg); }
-                }
-            });
-        });
-    }
-
     fn dispatch_cli_args(&mut self, args: &[String]) {
-        let cmd = args.first().map(String::as_str).unwrap_or("--show");
-        self.ensure_all_webviews();
+        let cmd = args.first().map(String::as_str).unwrap_or("--background");
         match cmd {
             "--show" => self.launcher.show(Some("launcher"), None),
             "--background" => {}
             "--toggle" => self.launcher.toggle(),
-            "--settings" => self.launcher.show(Some("settings"), None),
-            "--peek-settings" => self.launcher.show(Some("settings"), Some("quickpeek")),
+            "--settings" => self.open_settings("settings", None),
+            "--peek-settings" => self.open_settings("settings", Some("quickpeek")),
             "--search" => self.search.show_global(),
-            "--search-settings" => self.launcher.show(Some("settings"), Some("quicksearch")),
+            "--search-settings" => self.open_settings("settings", Some("quicksearch")),
             "--preview" => {
                 if let Some(path) = args.get(1) {
-                    let _ = self.peek.open_file(path, None, None, false);
+                    self.open_peek(path);
                 }
             }
             "--exit" => unsafe {
@@ -450,11 +593,18 @@ impl AppRuntime {
 
     fn handle_global_msg(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
+            WM_CTRL_HANDOFF_TO_LAUNCHER => {
+                let handoff = self.shared.pending_launcher_handoff.lock().unwrap().take();
+                if let Some((rect, maximized, restore_bounds)) = handoff {
+                    self.launcher.show_from_handoff(rect, maximized, restore_bounds);
+                    self.settings.hide_for_handoff();
+                }
+                Some(LRESULT(0))
+            }
             WM_TRAY_ICON => {
                 let evt = lparam.0 as u32 & 0xFFFF;
                 match evt {
                     WM_LBUTTONUP => {
-                        self.ensure_all_webviews();
                         self.launcher.toggle();
                     }
                     WM_RBUTTONUP => {
@@ -474,22 +624,18 @@ impl AppRuntime {
                             .unwrap_or(0);
                         match cmd {
                             CMD_SHOW_LAUNCHER => {
-                                self.ensure_all_webviews();
                                 self.launcher.show(Some("launcher"), None);
                             }
                             CMD_QUICK_SEARCH => {
-                                self.ensure_all_webviews();
                                 self.search.show_global();
                             }
                             CMD_RECENT_PEEK => {
                                 if let Some(p) = self.peek.last_path.clone() {
-                                    self.ensure_all_webviews();
-                                    let _ = self.peek.open_file(&p, None, None, false);
+                                    self.open_peek(&p);
                                 }
                             }
                             CMD_GESTURES => {
-                                self.ensure_all_webviews();
-                                self.launcher.show(Some("gestures"), None);
+                                self.open_settings("gestures", None);
                             }
                             CMD_TOGGLE_GESTURE_PAUSE => {
                                 if let Some(ref m) = self.mouse_hook {
@@ -505,8 +651,7 @@ impl AppRuntime {
                                 *g = !*g;
                             }
                             CMD_CHECK_UPDATE => {
-                                self.ensure_all_webviews();
-                                self.launcher.show(Some("settings"), Some("system"));
+                                self.open_settings("settings", Some("system"));
                                 let mirror = self.shared.state.read().unwrap().update.mirror_prefix.clone();
                                 let updater = self.shared.updater.clone();
                                 let _ = std::thread::spawn(move || {
@@ -514,16 +659,14 @@ impl AppRuntime {
                                 });
                             }
                             CMD_SETTINGS => {
-                                self.ensure_all_webviews();
-                                self.launcher.show(Some("settings"), None);
+                                self.open_settings("settings", None);
                             }
                             CMD_EXIT => unsafe { PostQuitMessage(0); },
                             _ => {}
                         }
                     }
                     NIN_BALLOONUSERCLICK => {
-                        self.ensure_all_webviews();
-                        self.launcher.show(Some("settings"), Some("system"));
+                        self.open_settings("settings", Some("system"));
                     }
                     _ => {}
                 }
@@ -553,36 +696,33 @@ impl AppRuntime {
                 for cmd in cmds {
                     match cmd {
                         GestureCommand::ToggleLauncher => {
-                            self.ensure_all_webviews();
                             self.launcher.toggle();
                         }
                         GestureCommand::ToggleQuickSearch => {
-                            self.ensure_all_webviews();
                             self.search.toggle_global();
                         }
                         GestureCommand::OpenSettings => {
-                            self.ensure_all_webviews();
-                            self.launcher.show(Some("gestures"), None);
+                            self.open_settings("gestures", None);
                         }
                         GestureCommand::QuickPeekSelected { target_hwnd } => {
-                            self.ensure_all_webviews();
+                            self.ensure_peek_webview();
                             self.peek.open_from_explorer(HWND(target_hwnd as *mut _), false);
                         }
                         GestureCommand::LaunchApp { app_entry_id, name } => {
                             let st_ro = self.shared.state.read().unwrap().clone();
-        for a in st_ro
-            .launcher
-            .categories
-            .iter()
-            .flat_map(|c| c.items.iter())
-            .filter(|i| i.id == app_entry_id)
-        {
-            let r = crate::native::launcher::launch(a);
-            if !r.ok {
-                let _ = self.shared.logger.write(&format!("手势启动失败({name}): {:?}", r.error_message));
-            }
-            break;
-        }
+                            for a in st_ro
+                                .launcher
+                                .categories
+                                .iter()
+                                .flat_map(|c| c.items.iter())
+                                .filter(|i| i.id == app_entry_id)
+                            {
+                                let r = crate::native::launcher::launch(a);
+                                if !r.ok {
+                                    let _ = self.shared.logger.write(&format!("手势启动失败({name}): {:?}", r.error_message));
+                                }
+                                break;
+                            }
                         }
                         GestureCommand::MouseActivity => {
                             if let Some(ref kb) = self.kb_hook {
@@ -598,33 +738,67 @@ impl AppRuntime {
             }
             WM_CTRL_INDEX_STATUS => {
                 let status = serde_json::to_value(self.shared.index.status()).unwrap_or(Value::Null);
-                self.launcher.post(&json!({ "type": "searchIndexStatus", "data": status }));
+                if self.settings.loaded && self.settings.visible {
+                    self.settings.post(&json!({ "type": "searchIndexStatus", "data": status }));
+                }
+                self.search.push_index_status(status);
+                Some(LRESULT(0))
+            }
+            WM_CTRL_STATE_COMMITTED => {
+                let pair = self.shared.pending_state_commit.lock().ok().and_then(|mut g| g.take());
+                if let Some((old, next)) = pair {
+                    let glass_changed = serde_json::to_string(&old.glass).ok() != serde_json::to_string(&next.glass).ok();
+                    let gesture_changed = serde_json::to_string(&old.gesture).ok() != serde_json::to_string(&next.gesture).ok();
+                    let peek_changed = serde_json::to_string(&old.peek).ok() != serde_json::to_string(&next.peek).ok();
+                    let search_changed = serde_json::to_string(&old.search).ok() != serde_json::to_string(&next.search).ok();
+                    if search_changed {
+                        self.shared.index.reload(next.search.clone());
+                        if let Some(ref kb) = self.kb_hook {
+                            kb.reload_search(&next.search);
+                        }
+                    }
+                    if search_changed || glass_changed {
+                        self.search.sync_settings();
+                    }
+                    if gesture_changed {
+                        if let Some(ref m) = self.mouse_hook {
+                            m.refresh_settings(&next.gesture);
+                        }
+                    }
+                    if peek_changed {
+                        if let Some(ref kb) = self.kb_hook {
+                            let _ = kb.reload_peek(&next.peek);
+                        }
+                    }
+                    if peek_changed || glass_changed {
+                        self.peek.sync_settings();
+                    }
+                    self.settings.on_state_committed(&next.glass);
+                    self.launcher.on_state_committed(&old.glass, &next.glass);
+                }
                 Some(LRESULT(0))
             }
             WM_CTRL_OPEN_SEARCH => {
-                self.ensure_all_webviews();
                 self.search.show_global();
                 Some(LRESULT(0))
             }
             WM_CTRL_OPEN_PEEK_RECENT => {
                 if let Some(p) = self.peek.last_path.clone() {
-                    self.ensure_all_webviews();
-                    let _ = self.peek.open_file(&p, None, None, false);
+                    self.open_peek(&p);
                 }
                 Some(LRESULT(0))
             }
             WM_CTRL_OPEN_PREVIEW => {
                 let path_opt = self.shared.pending_preview_path.lock().unwrap().take();
                 if let Some(p) = path_opt {
-                    self.ensure_all_webviews();
-                    let _ = self.peek.open_file(&p, None, None, false);
+                    self.open_peek(&p);
                 }
                 Some(LRESULT(0))
             }
             WM_CTRL_OPEN_SETTINGS => {
-                let sec = self.shared.pending_settings_section.lock().unwrap().take();
-                self.ensure_all_webviews();
-                self.launcher.show(Some("settings"), sec.as_deref());
+                let route = self.shared.pending_settings_route.lock().unwrap().take();
+                let (view, sec) = route.unwrap_or_else(|| ("settings".to_string(), None));
+                self.open_settings(&view, sec.as_deref());
                 Some(LRESULT(0))
             }
             WM_CTRL_QUIT => unsafe {
@@ -634,10 +808,8 @@ impl AppRuntime {
             WM_TIMER => {
                 match wparam.0 {
                     TIMER_MAINTENANCE => {
-                        self.launcher.maybe_release_low_memory();
-                        if let Some(ref m) = self.mouse_hook {
-                            m.refresh_settings(&self.shared.state.read().unwrap().gesture);
-                        }
+                        self.peek.maybe_release_idle();
+                        self.settings.maybe_release_idle();
                     }
                     TIMER_DIALOG_POLL => {
                         let sc = self.shared.state.read().unwrap().search.clone();
@@ -646,13 +818,6 @@ impl AppRuntime {
                         if let Some(event) = ev {
                             match event {
                                 DialogWatchEvent::Dock { hwnd, bounds, switched_folder } => {
-                                    self.search.ensure_webview(|msg| {
-                                        ACTIVE_CONTROLLER.with(|c| {
-                                            if let Some(ptr) = *c.borrow() {
-                                                unsafe { (*ptr).search.handle_rpc(msg); }
-                                            }
-                                        });
-                                    });
                                     self.search.dock_dialog(HWND(hwnd as *mut _), bounds, switched_folder.as_deref());
                                 }
                                 DialogWatchEvent::Undock => self.search.undock_dialog(),
@@ -681,6 +846,16 @@ impl AppRuntime {
     }
 }
 
+pub fn resolve_primary_startup_args(initial_args: &[String]) -> Vec<String> {
+    if initial_args.is_empty() {
+        vec!["--background".to_string()]
+    } else if initial_args[0] == "--relaunch" {
+        vec!["--show".to_string()]
+    } else {
+        initial_args.to_vec()
+    }
+}
+
 pub fn run_app(paths: AppPaths, initial_args: Vec<String>, preview_mode: bool) -> i32 {
     enable_per_monitor_dpi();
     let _ = paths.ensure_directories();
@@ -703,7 +878,7 @@ pub fn run_app(paths: AppPaths, initial_args: Vec<String>, preview_mode: bool) -
     }
 
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
     }
 
     let store = AtomicConfigStore::new(paths.clone());
@@ -711,8 +886,11 @@ pub fn run_app(paths: AppPaths, initial_args: Vec<String>, preview_mode: bool) -
     let logger = RollingLogger::new(&paths);
     let index = Arc::new(DirectoryIndexProvider::new(&paths));
     let updater = Arc::new(ReleaseUpdater::new(paths.clone(), &state.update.last_checked_utc));
-    let capture = Arc::new(BackdropCapture::new());
-    let resources = Arc::new(Lite2allsResources::new(&paths, capture));
+    let shared_backdrop = Arc::new(BackdropCapture::new());
+    let launcher_res = Arc::new(Lite2allsResources::new(&paths, shared_backdrop.clone()));
+    let settings_res = Arc::new(Lite2allsResources::new(&paths, shared_backdrop));
+    let peek_res = Arc::new(Lite2allsResources::new(&paths, Arc::new(BackdropCapture::new())));
+    let search_res = Arc::new(Lite2allsResources::new(&paths, Arc::new(BackdropCapture::new())));
 
     let shared = Arc::new(SharedState {
         state: RwLock::new(state.clone()),
@@ -725,15 +903,18 @@ pub fn run_app(paths: AppPaths, initial_args: Vec<String>, preview_mode: bool) -
         pending_ipc: Mutex::new(Vec::new()),
         pending_gestures: Mutex::new(Vec::new()),
         pending_preview_path: Mutex::new(None),
-        pending_settings_section: Mutex::new(None),
+        pending_settings_route: Mutex::new(None),
+        pending_launcher_handoff: Mutex::new(None),
+        pending_state_commit: Mutex::new(None),
         kb_hook_paused_peek: Mutex::new(false),
         kb_hook_paused_search: Mutex::new(false),
     });
 
     let cb = Arc::new(CallbacksImpl(shared.clone()));
-    let launcher = LauncherHost::create(paths.clone(), resources.clone(), cb.clone(), launcher_wnd_proc);
-    let peek = PeekHost::create(paths.clone(), resources.clone(), cb.clone(), peek_wnd_proc, office_wnd_proc);
-    let search = SearchHost::create(paths.clone(), resources.clone(), cb.clone(), search_wnd_proc);
+    let launcher = LauncherHost::create(paths.clone(), launcher_res, cb.clone(), launcher_wnd_proc);
+    let settings = SettingsHost::create(paths.clone(), settings_res, cb.clone(), settings_wnd_proc);
+    let peek = PeekHost::create(paths.clone(), peek_res, cb.clone(), peek_wnd_proc, office_wnd_proc);
+    let search = SearchHost::create(paths.clone(), search_res, cb.clone(), search_wnd_proc);
 
     *shared.main_hwnd.lock().unwrap() = launcher.hwnd.0 as isize;
     let tray = TrayIcon::new(launcher.hwnd);
@@ -771,6 +952,7 @@ pub fn run_app(paths: AppPaths, initial_args: Vec<String>, preview_mode: bool) -
     let mut runtime = Box::new(AppRuntime {
         shared: shared.clone(),
         launcher,
+        settings,
         peek,
         search,
         tray: Some(tray),
@@ -790,13 +972,7 @@ pub fn run_app(paths: AppPaths, initial_args: Vec<String>, preview_mode: bool) -
         SetTimer(runtime.launcher.hwnd, TIMER_AUTO_UPDATE, 8_500, None);
     }
 
-    let first_args = if initial_args.is_empty() {
-        vec!["--show".to_string()]
-    } else if initial_args[0] == "--relaunch" {
-        vec!["--show".to_string()]
-    } else {
-        initial_args
-    };
+    let first_args = resolve_primary_startup_args(&initial_args);
     runtime.dispatch_cli_args(&first_args);
 
     let mut msg = MSG::default();
@@ -821,11 +997,14 @@ pub fn run_app(paths: AppPaths, initial_args: Vec<String>, preview_mode: bool) -
     if let Some(mut t) = runtime.tray.take() {
         t.remove();
     }
+    runtime.peek.release_webview();
+    runtime.settings.release_webview();
+    runtime.launcher.revoke_drop();
     runtime.peek.reset_office();
     shared.index.stop();
     ipc.stop();
     unsafe {
-        CoUninitialize();
+        OleUninitialize();
     }
     0
 }

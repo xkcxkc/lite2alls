@@ -1275,6 +1275,66 @@ mod search_parity {
         fs::remove_file(&roundtrip).unwrap();
         println!("{bytes} {files} {folders} {load_ms} {query_ms} {returned}");
     }
+
+    #[test]
+    fn chunked_pool_boundary_truncate_and_streaming_roundtrip() {
+        let mut index = CompactFileIndex::default();
+        let now = Utc::now();
+        let root_id = index.add_entry(-1, r"F:\PoolTest", true, now).unwrap();
+
+        // 写入足够多的长 ASCII 文件名跨越 1 MiB 边界，并穿插重复插入触发 truncate 回退。
+        let mut long_names = Vec::new();
+        for i in 0..4200 {
+            let name = format!("f{i:04}_{}.txt", "a".repeat(260));
+            let id = index.add_entry(root_id, &name, false, now).unwrap();
+            let dup = index.add_entry(root_id, &name, false, now).unwrap();
+            assert_eq!(id, dup);
+            if i < 5 || i >= 4195 {
+                long_names.push((id, name));
+            }
+        }
+        // 同时验证非 ASCII 空/有效拼音以及零长读取边界。
+        let ascii_id = index.add_entry(root_id, "pure_ascii.log", false, now).unwrap();
+        let zh_id = index.add_entry(root_id, "测试文档.txt", false, now).unwrap();
+        assert_eq!(index.file_count(), 4202);
+
+        let dir = tmp();
+        let idx_path = dir.join("chunked.idx");
+        index.save_binary(&idx_path, "fp/chunked").unwrap();
+        // 确认无残留 .tmp 文件
+        let tmp_leftovers: Vec<_> = fs::read_dir(&*dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty());
+
+        let mut loaded = CompactFileIndex::default();
+        assert!(loaded.try_load_binary(&idx_path, "fp/chunked"));
+        assert_eq!(loaded.file_count(), 4202);
+        for (id, expected_name) in &long_names {
+            assert_eq!(loaded.get_full_path(*id), format!(r"F:\PoolTest\{expected_name}"));
+        }
+        assert!(loaded.get_full_path(ascii_id).ends_with("pure_ascii.log"));
+        assert!(loaded.get_full_path(zh_id).ends_with("测试文档.txt"));
+
+        // 二次流式保存应逐字节一致
+        let idx_path_2 = dir.join("chunked2.idx");
+        loaded.save_binary(&idx_path_2, "fp/chunked").unwrap();
+        assert_eq!(fs::read(&idx_path).unwrap(), fs::read(&idx_path_2).unwrap());
+
+        // 损坏尾随多余字节必须拒绝加载
+        let mut corrupt = fs::read(&idx_path).unwrap();
+        corrupt.push(0x42);
+        let corrupt_path = dir.join("corrupt.idx");
+        fs::write(&corrupt_path, &corrupt).unwrap();
+        let mut bad = CompactFileIndex::default();
+        assert!(!bad.try_load_binary(&corrupt_path, "fp/chunked"));
+
+        let _ = fs::remove_file(&idx_path);
+        let _ = fs::remove_file(&idx_path_2);
+        let _ = fs::remove_file(&corrupt_path);
+    }
 }
 
 fn check_v3(x: &SearchSettings) {

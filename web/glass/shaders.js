@@ -8,7 +8,7 @@ void main(){
 export const fragment = `#version 300 es
 precision highp float;
 uniform sampler2D uDesk;
-uniform vec2 uSize, uMouse;
+uniform vec2 uSize;
 uniform float uRadius, uBlur, uRefraction, uDispersion, uLuminance, uAppearance, uTintOpacity, uLiquid;
 out vec4 color;
 
@@ -80,11 +80,10 @@ void main(){
 
   float top = .5+.5*dot(normal,vec2(-.48,-.877));
   float fresnel = .04+.96*pow(1.-cosine,5.);
-  float glint = gaussian(length(xy-uMouse),114.);
   glass *= 1.-.105*gaussian(depth-2.15,1.15);
-  glass += vec3(.95,.98,1.)*(gaussian(depth-.52,.5)*(.18+.43*top+.17*glint)
-            +(.32*fresnel+.024*top)*gaussian(depth,6.)*uLiquid
-            +.012*glint);
+  glass += vec3(.95,.98,1.)*(gaussian(depth-.52,.5)*(.18+.43*top)
+            +(.32*fresnel+.024*top)*gaussian(depth,6.)*uLiquid);
   float noise = fract(52.982*fract(dot(xy,vec2(.06711056,.00583715))))-.5;
-  color = vec4(glass+noise*.01,1.);
+  float aa = uRadius < 0.5 ? 1.0 : 1.0 - smoothstep(-0.5, 0.65, d);
+  color = vec4(mix(sampleAt(xy, 0.0), glass + noise * 0.01, aa), 1.0);
 }`;

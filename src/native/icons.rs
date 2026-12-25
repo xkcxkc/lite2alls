@@ -437,6 +437,42 @@ pub fn extract_search_icon_data_url(path: &str) -> String {
     }
 }
 
+pub fn extract_extension_icon_data_url(ext_or_folder: &str) -> String {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::UI::Shell::SHGFI_USEFILEATTRIBUTES;
+    let is_folder = ext_or_folder == "<folder>";
+    let dummy = if is_folder {
+        "folder".to_string()
+    } else {
+        format!("file{ext_or_folder}")
+    };
+    let w_dummy = to_wide_null(&dummy);
+    let attrs = if is_folder { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    unsafe {
+        let mut shfi = SHFILEINFOW::default();
+        let size = size_of::<SHFILEINFOW>() as u32;
+        if SHGetFileInfoW(
+            PCWSTR(w_dummy.as_ptr()),
+            attrs,
+            Some(&mut shfi),
+            size,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        ) != 0
+            && !shfi.hIcon.is_invalid()
+        {
+            let png = hicon_to_png(shfi.hIcon, false);
+            let _ = DestroyIcon(shfi.hIcon);
+            if let Some(bytes) = png {
+                return format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                );
+            }
+        }
+    }
+    String::new()
+}
+
 pub struct ShellIconExtractor {
     cache: IconCacheStore,
 }

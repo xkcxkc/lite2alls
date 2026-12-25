@@ -9,7 +9,9 @@ use crate::core::models::AppState;
 use crate::core::paths::AppPaths;
 use crate::core::text_reader::TextEncodingReader;
 use crate::host::resources::Lite2allsResources;
-use crate::host::webview::{set_resource_response, WebMessageInfo, WebViewHost};
+use crate::host::webview::{
+    set_resource_response_from_resp, CoreWebView2Color, WebMessageInfo, WebViewHost,
+};
 use crate::native::backdrop::ScreenRect;
 use crate::native::explorer::{get_selection_context, select_path_in_explorer};
 use crate::native::icons::{has_per_file_icon, ShellIconExtractor};
@@ -17,26 +19,33 @@ use crate::native::office::OfficePreviewHost;
 use crate::native::range_stream::RANGE_LIMIT;
 use crate::native::startup::{get_status as get_startup_status, set_enabled as set_startup_enabled, StartupStatus};
 use crate::native::win32::{
-    get_cursor_pos, get_module_handle, get_scale_factor, get_window_rect,
-    monitor_work_area_for_point, open_with_default, reveal_in_explorer, set_clipboard_text,
-    set_foreground, set_rounded_region, set_topmost, to_wide_null,
+    bring_to_front, dwm_flush, get_cursor_pos, get_foreground_window, get_module_handle,
+    get_scale_factor, get_scale_factor_for_point, get_window_rect, monitor_bounds_for_window,
+    monitor_work_area_for_point, monitor_work_area_for_window, neutral_bg_rgb, open_with_default,
+    owns_window, paint_solid_background, reveal_in_explorer, set_clipboard_text,
+    set_rounded_region, set_topmost, to_wide_null,
 };
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, HDC};
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetClientRect, IsZoomed, RegisterClassW, SendMessageW,
-    SetWindowPos, ShowWindow, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_NCLBUTTONDOWN, WM_SIZE, WNDCLASSW, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    CreateWindowExW, GetClientRect, PostMessageW, RegisterClassW, SendMessageW, SetWindowPos,
+    ShowWindow, CS_DROPSHADOW, MINMAXINFO, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_SIZE, WM_SYSCOMMAND, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
+pub const WM_PEEK_NAV_DONE: u32 = 0x8000 + 221;
+pub const WM_PEEK_CHECK_BLUR: u32 = 0x8000 + 222;
 const PEEK_CLASS: &str = "Lite2allsRust.Peek";
 const OFFICE_CLASS: &str = "Lite2allsRust.OfficeOverlay";
 
@@ -61,8 +70,20 @@ pub struct PeekHost {
     pub webview: Option<WebViewHost>,
     pub office: OfficePreviewHost,
     pub visible: bool,
+    pub loaded: bool,
+    pub wv_creating: bool,
+    wv_gen: u64,
+    preview_gen: u64,
+    last_hidden_at: Option<Instant>,
+    sync_seq: Arc<AtomicU64>,
     pub pinned: bool,
     pub suppressed: bool,
+    pub resizing: bool,
+    pub maximized: bool,
+    user_resized_this_session: bool,
+    restore_bounds: Option<RECT>,
+    office_loaded_path: Option<String>,
+    office_stage_logical: Option<(f64, f64, f64, f64)>,
     pub last_path: Option<String>,
     source_hwnd: Option<(HWND, bool)>,
     navigator: SiblingNavigator,
@@ -86,6 +107,7 @@ impl PeekHost {
         let hinst = get_module_handle();
         unsafe {
             let _ = RegisterClassW(&WNDCLASSW {
+                style: CS_DROPSHADOW,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinst.into(),
                 lpszClassName: PCWSTR(cls_w.as_ptr()),
@@ -99,18 +121,22 @@ impl PeekHost {
             });
         }
         let st = callbacks.get_state();
-        let w = st.glass.peek_width.clamp(480, 1600);
-        let h = st.glass.peek_height.clamp(360, 1100);
-        let wa = monitor_work_area_for_point(get_cursor_pos());
+        let cursor = get_cursor_pos();
+        let wa = monitor_work_area_for_point(cursor);
+        let scale = get_scale_factor_for_point(cursor);
+        let w = ((st.glass.peek_width as f64 * scale).round() as i32)
+            .clamp((WindowSizePlanner::MIN_LOGICAL_WIDTH as f64 * scale).round() as i32, (wa.right - wa.left).max(480));
+        let h = ((st.glass.peek_height as f64 * scale).round() as i32)
+            .clamp((WindowSizePlanner::MIN_LOGICAL_HEIGHT as f64 * scale).round() as i32, (wa.bottom - wa.top).max(360));
         let x = wa.left + ((wa.right - wa.left - w) / 2).max(0);
         let y = wa.top + ((wa.bottom - wa.top - h) / 2).max(0);
-        let title = to_wide_null("Lite2allsRust Quick Peek");
+        let title = to_wide_null("Lite2alls 快览");
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 PCWSTR(cls_w.as_ptr()),
                 PCWSTR(title.as_ptr()),
-                WS_POPUP | WS_THICKFRAME,
+                WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 x,
                 y,
                 w,
@@ -122,12 +148,13 @@ impl PeekHost {
             )
             .unwrap_or_default()
         };
+        // Owned top-level WS_POPUP overlay matching C# OfficeOverlayForm (avoids z-order clash with WebView2 child HWND).
         let office_hwnd = unsafe {
             CreateWindowExW(
-                Default::default(),
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 PCWSTR(off_w.as_ptr()),
                 PCWSTR::null(),
-                WS_CHILD,
+                WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 0,
                 0,
                 1,
@@ -147,8 +174,20 @@ impl PeekHost {
             webview: None,
             office: OfficePreviewHost::new(),
             visible: false,
+            loaded: false,
+            wv_creating: false,
+            wv_gen: 0,
+            preview_gen: 0,
+            last_hidden_at: None,
+            sync_seq: Arc::new(AtomicU64::new(0)),
             pinned: st.peek.pin_by_default,
             suppressed: false,
+            resizing: false,
+            maximized: false,
+            user_resized_this_session: false,
+            restore_bounds: None,
+            office_loaded_path: None,
+            office_stage_logical: None,
             last_path: None,
             source_hwnd: None,
             navigator: SiblingNavigator::new(None),
@@ -160,40 +199,114 @@ impl PeekHost {
         }
     }
 
+    fn neutral_bg(&self) -> (u8, u8, u8) {
+        let st = self.callbacks.get_state();
+        neutral_bg_rgb(&st.glass.appearance)
+    }
+
+    pub fn apply_window_region(&self) {
+        if let Some(rc) = get_window_rect(self.hwnd) {
+            let st = self.callbacks.get_state();
+            let scale = get_scale_factor(self.hwnd);
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            let mut r = ((st.glass.corner_radius as f64 * scale).round() as i32).min(w.min(h) / 2);
+            if self.maximized {
+                r = r.min((12.0 * scale).round() as i32);
+            }
+            set_rounded_region(self.hwnd, w, h, r.max(0));
+        }
+    }
+
+    pub fn release_webview(&mut self) {
+        self.reset_office();
+        self.wv_gen = self.wv_gen.wrapping_add(1);
+        self.wv_creating = false;
+        self.loaded = false;
+        if let Some(mut wv) = self.webview.take() {
+            wv.close();
+        }
+    }
+
+    pub fn maybe_release_idle(&mut self) {
+        if self.visible {
+            return;
+        }
+        if self.webview.is_none() && !self.wv_creating {
+            return;
+        }
+        if let Some(at) = self.last_hidden_at {
+            if at.elapsed() >= Duration::from_secs(60) {
+                self.release_webview();
+            }
+        }
+    }
+
     pub fn ensure_webview<M>(&mut self, on_msg: M)
     where
         M: Fn(WebMessageInfo) + 'static,
     {
-        if self.webview.is_some() {
+        if self.webview.is_some() || self.wv_creating {
             return;
         }
+        self.wv_gen = self.wv_gen.wrapping_add(1);
+        let expected_gen = self.wv_gen;
+        self.wv_creating = true;
+        self.loaded = false;
         let resources = self.resources.clone();
         let wv_dir = self.paths.webview2_dir.clone();
         let hwnd = self.hwnd;
         let self_ptr = self as *mut PeekHost;
-        let _ = WebViewHost::create(
+        let rgb = self.neutral_bg();
+        let bg = CoreWebView2Color { a: 255, r: rgb.0, g: rgb.1, b: rgb.2 };
+        let res = WebViewHost::create(
             hwnd,
             &wv_dir,
             "https://lite2alls.local/peek.html",
-            true,
+            bg,
             move |env, args| unsafe {
                 if let Some(req) = crate::host::webview::read_resource_request(args) {
                     let resp = resources.load(&req.uri, &req.method, req.range.as_deref());
-                    set_resource_response(env, args, resp.status, resp.reason, &resp.headers, &resp.body);
+                    set_resource_response_from_resp(env, args, &resp);
                 }
             },
             on_msg,
-            move |_| {},
+            move |ok| {
+                if ok {
+                    unsafe {
+                        if (*self_ptr).wv_gen == expected_gen {
+                            let _ = PostMessageW(hwnd, WM_PEEK_NAV_DONE, WPARAM(expected_gen as usize), LPARAM(0));
+                        }
+                    }
+                }
+            },
             move |res| match res {
-                Ok(wv) => unsafe {
+                Ok(mut wv) => unsafe {
+                    if (*self_ptr).wv_gen != expected_gen {
+                        wv.close();
+                        return;
+                    }
+                    (*self_ptr).wv_creating = false;
                     (*self_ptr).webview = Some(wv);
                     (*self_ptr).sync_webview_bounds();
+                    if !(*self_ptr).visible {
+                        if let Some(ref w) = (*self_ptr).webview {
+                            w.set_visible(false);
+                        }
+                    }
                 },
                 Err(err) => unsafe {
+                    if (*self_ptr).wv_gen == expected_gen {
+                        (*self_ptr).wv_creating = false;
+                    }
                     (*self_ptr).callbacks.report(&format!("快览 WebView2 初始化失败: {err}"));
                 },
             },
         );
+        if let Err(err) = res {
+            self.wv_creating = false;
+            self.callbacks.report(&format!("快览 WebView2 初始化失败: {err}"));
+        }
     }
 
     pub fn sync_webview_bounds(&self) {
@@ -207,9 +320,76 @@ impl PeekHost {
     }
 
     pub fn reset_office(&mut self) {
+        self.office_loaded_path = None;
+        self.office_stage_logical = None;
         self.office.unload();
         unsafe {
             let _ = ShowWindow(self.office_hwnd, SW_HIDE);
+        }
+    }
+
+    fn sync_office_overlay(&mut self) -> Value {
+        let Some((x, y, w, h)) = self.office_stage_logical else {
+            self.reset_office();
+            return json!({ "Ok": true, "ErrorCode": "", "ErrorMessage": "" });
+        };
+        if !self.visible || self.suppressed || w <= 2.0 || h <= 2.0 {
+            self.office.unload();
+            self.office_loaded_path = None;
+            unsafe {
+                let _ = ShowWindow(self.office_hwnd, SW_HIDE);
+            }
+            return json!({ "Ok": true, "ErrorCode": "", "ErrorMessage": "" });
+        }
+        let Some(path) = self.last_path.clone() else {
+            return json!({ "Ok": true, "ErrorCode": "", "ErrorMessage": "" });
+        };
+        let scale = get_scale_factor(self.hwnd);
+        let mut pt = POINT {
+            x: (x * scale).round() as i32,
+            y: (y * scale).round() as i32,
+        };
+        let pw = ((w * scale).round() as i32).max(1);
+        let ph = ((h * scale).round() as i32).max(1);
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let _ = SetWindowPos(self.office_hwnd, HWND::default(), pt.x, pt.y, pw, ph, SWP_NOACTIVATE | SWP_NOZORDER);
+            let _ = ShowWindow(self.office_hwnd, SW_SHOWNOACTIVATE);
+        }
+        let res = if self.office_loaded_path.as_deref() == Some(path.as_str()) {
+            self.office.resize(pw, ph)
+        } else {
+            let r = self.office.preview(Path::new(&path), self.office_hwnd, pw, ph);
+            if r.ok {
+                self.office_loaded_path = Some(path);
+            } else {
+                unsafe {
+                    let _ = ShowWindow(self.office_hwnd, SW_HIDE);
+                }
+                self.office_loaded_path = None;
+                self.office_stage_logical = None;
+                let err_json = json!({ "Ok": false, "ErrorCode": r.error_code, "ErrorMessage": r.error_message });
+                if self.loaded {
+                    self.post(&json!({ "type": "officeError", "data": err_json }));
+                }
+            }
+            r
+        };
+        json!({ "Ok": res.ok, "ErrorCode": res.error_code, "ErrorMessage": res.error_message })
+    }
+
+    pub fn sync_settings(&mut self) {
+        let rgb = self.neutral_bg();
+        if let Some(ref wv) = self.webview {
+            wv.set_background_color(CoreWebView2Color { a: 255, r: rgb.0, g: rgb.1, b: rgb.2 });
+        }
+        let st = self.callbacks.get_state();
+        if !self.visible {
+            self.pinned = st.peek.pin_by_default;
+        }
+        self.apply_window_region();
+        if self.loaded {
+            self.post(&json!({ "type": "settingsChanged", "data": self.settings_payload() }));
         }
     }
 
@@ -229,6 +409,59 @@ impl PeekHost {
         })
     }
 
+    fn backdrop_info(&self) -> Value {
+        match self.resources.capture.latest() {
+            Some(s) => json!({
+                "seq": s.seq,
+                "url": format!("/__backdrop?seq={}", s.seq),
+                "luminance": s.luminance,
+                "width": s.width,
+                "height": s.height
+            }),
+            None => json!(null),
+        }
+    }
+
+    fn capture_monitor_backdrop(&self) {
+        let Some(rc) = get_window_rect(self.hwnd) else {
+            return;
+        };
+        if !self.callbacks.is_preview_mode() {
+            dwm_flush();
+            let mon = monitor_bounds_for_window(self.hwnd)
+                .unwrap_or_else(|| monitor_work_area_for_point(get_cursor_pos()));
+            let _ = self.resources.capture.capture_screen_snapshot(ScreenRect {
+                x: mon.left,
+                y: mon.top,
+                width: (mon.right - mon.left).max(1),
+                height: (mon.bottom - mon.top).max(1),
+            });
+        }
+        let _ = self.resources.capture.slice_region(ScreenRect {
+            x: rc.left,
+            y: rc.top,
+            width: (rc.right - rc.left).max(1),
+            height: (rc.bottom - rc.top).max(1),
+        });
+    }
+
+    fn slice_backdrop(&self) {
+        if !self.visible || !self.resources.capture.has_screen_snapshot() {
+            return;
+        }
+        if let Some(rc) = get_window_rect(self.hwnd) {
+            let _ = self.resources.capture.slice_region(ScreenRect {
+                x: rc.left,
+                y: rc.top,
+                width: (rc.right - rc.left).max(1),
+                height: (rc.bottom - rc.top).max(1),
+            });
+            if self.loaded {
+                self.post(&json!({ "type": "backdropChanged", "data": self.backdrop_info() }));
+            }
+        }
+    }
+
     pub fn state_payload(&self) -> Value {
         let st = if self.callbacks.is_preview_mode() {
             StartupStatus::default()
@@ -238,7 +471,7 @@ impl PeekHost {
         json!({
             "settings": self.settings_payload(),
             "current": self.current_payload,
-            "backdrop": self.refresh_backdrop(),
+            "backdrop": self.backdrop_info(),
             "startup": { "registered": st.registered, "disabled": st.disabled_by_windows, "enabled": st.enabled, "command": "" },
             "preview": self.callbacks.is_preview_mode(),
             "settingsOpen": self.suppressed,
@@ -259,15 +492,26 @@ impl PeekHost {
             width: (rc.right - rc.left).max(1),
             height: (rc.bottom - rc.top).max(1),
         };
-        match self.resources.capture.capture_region(rect) {
-            Ok(s) => json!({
+        let snap = if !self.visible {
+            if self.callbacks.is_preview_mode() && self.resources.capture.has_screen_snapshot() {
+                self.resources.capture.slice_region(rect)
+            } else {
+                return json!(null);
+            }
+        } else if self.resources.capture.has_screen_snapshot() {
+            self.resources.capture.slice_region(rect)
+        } else {
+            self.resources.capture.capture_region(rect).ok()
+        };
+        match snap {
+            Some(s) => json!({
                 "seq": s.seq,
                 "url": format!("/__backdrop?seq={}", s.seq),
                 "luminance": s.luminance,
                 "width": s.width,
                 "height": s.height
             }),
-            Err(_) => json!(null),
+            None => json!(null),
         }
     }
 
@@ -388,47 +632,84 @@ impl PeekHost {
         });
 
         self.reset_office();
+        self.preview_gen = self.preview_gen.wrapping_add(1);
         self.current_payload = Some(payload.clone());
         self.last_path = Some(path.to_string());
+        self.last_hidden_at = None;
 
-        if st.peek.auto_size_by_content {
-            let wa = monitor_work_area_for_point(get_cursor_pos());
-            let scale = get_scale_factor(self.hwnd);
-            let (media_w, media_h) = if meta.kind == PreviewKind::IMAGE {
-                WindowSizePlanner::try_read_image_dimensions(p).unwrap_or((0, 0))
+        let target_pt = if self.visible {
+            get_window_rect(self.hwnd)
+                .map(|r| POINT { x: r.left + (r.right - r.left) / 2, y: r.top + (r.bottom - r.top) / 2 })
+                .unwrap_or_else(get_cursor_pos)
+        } else {
+            get_cursor_pos()
+        };
+        let wa = monitor_work_area_for_point(target_pt);
+        let scale = get_scale_factor_for_point(target_pt);
+        let wa_w = (wa.right - wa.left).max(480);
+        let wa_h = (wa.bottom - wa.top).max(360);
+
+        if !self.user_resized_this_session && !self.maximized {
+            let (lw, lh) = if st.peek.auto_size_by_content {
+                let (media_w, media_h) = if meta.kind == PreviewKind::IMAGE {
+                    WindowSizePlanner::try_read_image_dimensions(p).unwrap_or((0, 0))
+                } else {
+                    (0, 0)
+                };
+                WindowSizePlanner::compute_size(
+                    &meta.kind,
+                    media_w,
+                    media_h,
+                    (wa_w, wa_h),
+                    scale,
+                    Some(&st.glass),
+                    true,
+                )
             } else {
-                (0, 0)
+                (
+                    st.glass.peek_width.max(WindowSizePlanner::MIN_LOGICAL_WIDTH),
+                    st.glass.peek_height.max(WindowSizePlanner::MIN_LOGICAL_HEIGHT),
+                )
             };
-            let (lw, lh) = WindowSizePlanner::compute_size(
-                &meta.kind,
-                media_w,
-                media_h,
-                (wa.right - wa.left, wa.bottom - wa.top),
-                scale,
-                Some(&st.glass),
-                st.peek.auto_size_by_content,
-            );
-            let pw = (lw as f64 * scale).round() as i32;
-            let ph = (lh as f64 * scale).round() as i32;
-            let x = wa.left + ((wa.right - wa.left - pw) / 2).max(0);
-            let y = wa.top + ((wa.bottom - wa.top - ph) / 2).max(0);
+            let pw = ((lw as f64 * scale).round() as i32).min(wa_w);
+            let ph = ((lh as f64 * scale).round() as i32).min(wa_h);
+            let (cx, cy) = if self.visible {
+                (target_pt.x, target_pt.y)
+            } else {
+                (wa.left + wa_w / 2, wa.top + wa_h / 2)
+            };
+            let x = (cx - pw / 2).clamp(wa.left, (wa.right - pw).max(wa.left));
+            let y = (cy - ph / 2).clamp(wa.top, (wa.bottom - ph).max(wa.top));
             unsafe {
                 let _ = SetWindowPos(self.hwnd, HWND::default(), x, y, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
             }
-            set_rounded_region(self.hwnd, pw, ph, (st.glass.corner_radius as f64 * scale).round() as i32);
         }
+        self.apply_window_region();
 
         if !self.visible {
+            self.capture_monitor_backdrop();
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
             }
-            set_topmost(self.hwnd, self.pinned);
-            set_foreground(self.hwnd);
             self.visible = true;
             self.callbacks.set_peek_showing(true);
+        } else {
+            self.slice_backdrop();
+        }
+        if !self.callbacks.is_preview_mode() {
+            bring_to_front(self.hwnd, self.pinned);
         }
         self.sync_webview_bounds();
-        self.post(&json!({ "type": "previewChanged", "data": payload }));
+        // Critical fix: always restore WebView2 visibility and focus after hide().
+        if let Some(ref wv) = self.webview {
+            wv.set_visible(true);
+            wv.move_focus();
+        }
+        if self.loaded {
+            self.post(&json!({ "type": "previewChanged", "data": payload }));
+            self.post(&json!({ "type": "viewChanged", "data": { "settingsOpen": self.suppressed } }));
+            self.post(&json!({ "type": "backdropChanged", "data": self.backdrop_info() }));
+        }
         Ok(payload)
     }
 
@@ -458,29 +739,52 @@ impl PeekHost {
     pub fn hide(&mut self) {
         self.reset_office();
         self.resources.files.revoke();
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        self.current_payload = None;
+        self.drag_active = false;
+        self.resizing = false;
+        self.maximized = false;
+        self.user_resized_this_session = false;
+        self.suppressed = false;
+        self.callbacks.set_peek_suppressed(false);
+        self.callbacks.set_peek_arrows(false, false);
+        if self.loaded {
+            self.post(&json!({ "type": "hidden", "data": Value::Null }));
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
         self.visible = false;
+        self.last_hidden_at = Some(Instant::now());
         self.callbacks.set_peek_showing(false);
+        self.resources.capture.clear_screen_snapshot();
         if let Some(ref wv) = self.webview {
             wv.set_visible(false);
         }
     }
 
     pub fn step_sibling(&mut self, delta: i32) -> Result<Value, String> {
+        if !self.visible {
+            return Ok(json!(false));
+        }
         let Some(next) = self.navigator.step(delta) else {
             return Ok(json!(false));
         };
         let next_str = next.to_string_lossy().to_string();
         let res = self.open_file(&next_str, None, None, true)?;
-        // v1.2.5: reverse-sync Explorer selection
+        // v1.2.5: reverse-sync Explorer selection (sequence-guarded against stale races)
         if let Some((exp_hwnd, is_desk)) = self.source_hwnd {
+            let seq = self.sync_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let sync_seq = self.sync_seq.clone();
             let p_clone = next_str.clone();
             let raw = exp_hwnd.0 as isize;
             let _ = std::thread::Builder::new()
                 .name("Lite2alls.PeekSync".into())
                 .spawn(move || {
+                    if sync_seq.load(Ordering::Acquire) != seq {
+                        return;
+                    }
                     let _ = select_path_in_explorer(HWND(raw as *mut _), is_desk, &p_clone);
                 });
         }
@@ -569,29 +873,20 @@ impl PeekHost {
                 Ok(json!(true))
             }
             "updateOfficeRect" => {
+                if !self.visible || self.suppressed {
+                    return Ok(json!({ "Ok": true, "ErrorCode": "", "ErrorMessage": "" }));
+                }
                 let x = num("x")?;
                 let y = num("y")?;
                 let w = num("width")?;
                 let h = num("height")?;
                 let vis = flag("visible");
-                if !vis || w <= 2.0 || h <= 2.0 {
-                    self.reset_office();
-                    return Ok(json!({ "ok": true }));
-                }
-                let scale = get_scale_factor(self.hwnd);
-                let px = (x * scale).round() as i32;
-                let py = (y * scale).round() as i32;
-                let pw = (w * scale).round() as i32;
-                let ph = (h * scale).round() as i32;
-                unsafe {
-                    let _ = SetWindowPos(self.office_hwnd, HWND::default(), px, py, pw, ph, SWP_NOACTIVATE | SWP_NOZORDER);
-                    let _ = ShowWindow(self.office_hwnd, SW_SHOW);
-                }
-                if let Some(ref path) = self.last_path {
-                    let res = self.office.preview(Path::new(path), self.office_hwnd, pw, ph);
-                    return Ok(json!({ "ok": res.ok, "errorCode": res.error_code, "errorMessage": res.error_message }));
-                }
-                Ok(json!({ "ok": true }))
+                self.office_stage_logical = if vis && w > 2.0 && h > 2.0 {
+                    Some((x, y, w, h))
+                } else {
+                    None
+                };
+                Ok(self.sync_office_overlay())
             }
             "setOverlaySuppressed" => {
                 let s = flag("suppressed");
@@ -693,22 +988,24 @@ impl PeekHost {
             }
             "dragMove" => {
                 if self.drag_active {
+                    self.maximized = false;
                     let pt = get_cursor_pos();
                     let nx = self.drag_start.2 + (pt.x - self.drag_start.0);
                     let ny = self.drag_start.3 + (pt.y - self.drag_start.1);
                     unsafe {
-                        let _ = SetWindowPos(self.hwnd, HWND::default(), nx, ny, 0, 0, SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE);
+                        let _ = SetWindowPos(self.hwnd, HWND::default(), nx, ny, 0, 0, SWP_NOZORDER | SWP_NOSIZE);
                     }
                     if let Some(ref wv) = self.webview {
                         wv.notify_parent_position_changed();
+                    }
+                    if self.office_stage_logical.is_some() {
+                        let _ = self.sync_office_overlay();
                     }
                 }
                 Ok(json!(true))
             }
             "endDrag" => {
                 self.drag_active = false;
-                let bp = self.refresh_backdrop();
-                self.post(&json!({ "type": "backdrop", "data": bp }));
                 Ok(json!(true))
             }
             "navigateSibling" => {
@@ -720,33 +1017,57 @@ impl PeekHost {
             }
             "beginResize" => {
                 let edge = req_str("edge")?;
-                let hit = match edge.as_str() {
-                    "n" | "top" => HTTOP,
-                    "s" | "bottom" => HTBOTTOM,
-                    "w" | "left" => HTLEFT,
-                    "e" | "right" => HTRIGHT,
-                    "nw" | "top-left" => HTTOPLEFT,
-                    "ne" | "top-right" => HTTOPRIGHT,
-                    "sw" | "bottom-left" => HTBOTTOMLEFT,
-                    "se" | "bottom-right" => HTBOTTOMRIGHT,
+                let dir = match edge.as_str() {
+                    "w" | "left" => 1usize,
+                    "e" | "right" => 2,
+                    "n" | "top" => 3,
+                    "nw" | "top-left" => 4,
+                    "ne" | "top-right" => 5,
+                    "s" | "bottom" => 6,
+                    "sw" | "bottom-left" => 7,
+                    "se" | "bottom-right" => 8,
                     _ => return Ok(json!(true)),
                 };
+                self.maximized = false;
+                self.resizing = true;
                 unsafe {
                     let _ = ReleaseCapture();
-                    let _ = SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, WPARAM(hit as usize), LPARAM(0));
+                    let _ = SendMessageW(self.hwnd, WM_SYSCOMMAND, WPARAM(0xF000 + dir), LPARAM(0));
                 }
                 Ok(json!(true))
             }
-            "toggleMaximize" => unsafe {
-                let zoomed = if IsZoomed(self.hwnd).as_bool() {
-                    let _ = ShowWindow(self.hwnd, SW_RESTORE);
-                    false
+            "toggleMaximize" => {
+                let area = monitor_work_area_for_window(self.hwnd);
+                if !self.maximized {
+                    self.restore_bounds = get_window_rect(self.hwnd);
+                    let aw = (area.right - area.left).max(480);
+                    let ah = (area.bottom - area.top).max(360);
+                    let pad_x = ((aw as f64 * 0.03).round() as i32).max(12);
+                    let pad_y = ((ah as f64 * 0.03).round() as i32).max(12);
+                    let w = (aw - pad_x * 2).max(480).min(aw);
+                    let h = (ah - pad_y * 2).max(360).min(ah);
+                    unsafe {
+                        let _ = SetWindowPos(self.hwnd, HWND::default(), area.left + pad_x, area.top + pad_y, w, h, SWP_NOZORDER);
+                    }
+                    self.maximized = true;
                 } else {
-                    let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
-                    true
-                };
-                Ok(json!(zoomed))
-            },
+                    self.maximized = false;
+                    if let Some(rc) = self.restore_bounds.take() {
+                        if (rc.right - rc.left) >= 480 && (rc.bottom - rc.top) >= 360 {
+                            unsafe {
+                                let _ = SetWindowPos(self.hwnd, HWND::default(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER);
+                            }
+                        }
+                    }
+                }
+                self.apply_window_region();
+                self.sync_webview_bounds();
+                self.slice_backdrop();
+                if self.office_stage_logical.is_some() {
+                    let _ = self.sync_office_overlay();
+                }
+                Ok(json!(self.maximized))
+            }
             "hideWindow" => {
                 self.hide();
                 Ok(json!(true))
@@ -759,16 +1080,115 @@ impl PeekHost {
         }
     }
 
-    pub fn handle_window_msg(&mut self, msg: u32, wparam: WPARAM, _lparam: LPARAM) -> Option<LRESULT> {
+    pub fn check_blur(&mut self) {
+        if !self.visible || self.pinned || self.suppressed || self.drag_active || self.resizing || self.callbacks.is_preview_mode() {
+            return;
+        }
+        if !self.callbacks.get_state().peek.close_on_blur {
+            return;
+        }
+        let fg = get_foreground_window();
+        if owns_window(self.hwnd, fg) || owns_window(self.office_hwnd, fg) {
+            return;
+        }
+        self.hide();
+    }
+
+    pub fn handle_window_msg(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
+            WM_ERASEBKGND => {
+                let rgb = self.neutral_bg();
+                paint_solid_background(self.hwnd, HDC(wparam.0 as *mut _), rgb);
+                Some(LRESULT(1))
+            }
+            WM_GETMINMAXINFO => {
+                if lparam.0 != 0 {
+                    let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                    let s = get_scale_factor(self.hwnd);
+                    let area = monitor_work_area_for_window(self.hwnd);
+                    mmi.ptMinTrackSize.x = (WindowSizePlanner::MIN_LOGICAL_WIDTH as f64 * s).round() as i32;
+                    mmi.ptMinTrackSize.y = (WindowSizePlanner::MIN_LOGICAL_HEIGHT as f64 * s).round() as i32;
+                    mmi.ptMaxTrackSize.x = ((area.right - area.left) as f64 * 0.96).floor() as i32;
+                    mmi.ptMaxTrackSize.y = ((area.bottom - area.top) as f64 * 0.96).floor() as i32;
+                }
+                Some(LRESULT(0))
+            }
+            WM_ENTERSIZEMOVE => {
+                self.resizing = true;
+                Some(LRESULT(0))
+            }
+            WM_EXITSIZEMOVE => {
+                let was_resizing = self.resizing;
+                self.resizing = false;
+                if was_resizing && self.visible {
+                    self.user_resized_this_session = true;
+                    self.apply_window_region();
+                    if self.office_stage_logical.is_some() {
+                        let _ = self.sync_office_overlay();
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_DPICHANGED => {
+                if lparam.0 != 0 {
+                    let suggested = unsafe { *(lparam.0 as *const RECT) };
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            HWND::default(),
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                self.apply_window_region();
+                self.sync_webview_bounds();
+                if let Some(ref wv) = self.webview {
+                    wv.normalize_zoom(self.hwnd, || {});
+                }
+                if self.office_stage_logical.is_some() {
+                    let _ = self.sync_office_overlay();
+                }
+                Some(LRESULT(0))
+            }
             WM_SIZE => {
                 self.sync_webview_bounds();
+                self.apply_window_region();
+                if self.office_stage_logical.is_some() {
+                    let _ = self.sync_office_overlay();
+                }
                 Some(LRESULT(0))
             }
             WM_ACTIVATE => {
-                if (wparam.0 & 0xFFFF) == 0 && self.visible && !self.pinned {
-                    if self.callbacks.get_state().peek.close_on_blur {
-                        self.hide();
+                if (wparam.0 & 0xFFFF) == 0 && !self.callbacks.is_preview_mode() {
+                    unsafe {
+                        let _ = PostMessageW(self.hwnd, WM_PEEK_CHECK_BLUR, WPARAM(0), LPARAM(0));
+                    }
+                }
+                Some(LRESULT(0))
+            }
+            WM_PEEK_CHECK_BLUR => {
+                self.check_blur();
+                Some(LRESULT(0))
+            }
+            WM_PEEK_NAV_DONE => {
+                if wparam.0 != 0 && (wparam.0 as u64) != self.wv_gen {
+                    return Some(LRESULT(0));
+                }
+                self.loaded = true;
+                let hwnd = self.hwnd;
+                if let Some(ref wv) = self.webview {
+                    wv.normalize_zoom(hwnd, || {});
+                }
+                if self.visible {
+                    let payload = self.state_payload();
+                    self.post(&json!({ "type": "ready", "data": payload }));
+                    if let Some(ref wv) = self.webview {
+                        wv.set_visible(true);
+                        wv.move_focus();
                     }
                 }
                 Some(LRESULT(0))
@@ -778,8 +1198,7 @@ impl PeekHost {
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
-                self.reset_office();
-                self.webview = None;
+                self.release_webview();
                 Some(LRESULT(0))
             }
             _ => None,

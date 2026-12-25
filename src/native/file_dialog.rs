@@ -1,18 +1,19 @@
 use crate::core::hotkey::{QuickSwitchTracker, QuickSwitchWindow};
 use crate::native::explorer::get_explorer_folder_path;
 use crate::native::win32::{
-    from_wide_slice, get_class_name, get_foreground_window, get_window_rect, is_window,
-    is_window_visible, root_window, to_wide_null,
+    bring_to_front, from_wide_slice, get_class_name, get_foreground_window, get_window_rect,
+    is_window, is_window_visible, root_window, to_wide_null,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetDlgCtrlID, GetDlgItem, GetParent, GetWindowThreadProcessId, IsIconic,
-    SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
+    PostMessageW, SendMessageTimeoutW, BM_CLICK, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
     WM_COMMAND, WM_GETTEXT, WM_GETTEXTLENGTH, WM_SETTEXT,
 };
 
@@ -102,6 +103,21 @@ pub fn is_dialog_alive(dlg: HWND) -> bool {
     is_window(dlg) && is_window_visible(dlg)
 }
 
+pub fn is_save_dialog_label(ok_text: &str, title: &str) -> bool {
+    let ok_text = ok_text.replace('&', "").to_lowercase();
+    if ok_text.contains("保存") || ok_text.contains("save") {
+        return true;
+    }
+    if ["打开", "open", "选择", "select", "上传", "upload", "插入", "insert", "导入", "import"]
+        .iter()
+        .any(|label| ok_text.contains(label))
+    {
+        return false;
+    }
+    let title = title.replace('&', "").to_lowercase();
+    title.contains("保存") || title.contains("另存为") || title.contains("save")
+}
+
 fn read_text(hwnd: HWND) -> Option<String> {
     unsafe {
         let mut len = 0usize;
@@ -152,6 +168,45 @@ fn write_text(edit: HWND, value: &str) -> bool {
             return false;
         }
         read_text(edit).as_deref() == Some(value)
+    }
+}
+
+fn write_text_and_notify(dlg: HWND, edit: HWND, value: &str) -> bool {
+    if !write_text(edit, value) {
+        return false;
+    }
+    unsafe {
+        let combo = GetParent(edit).unwrap_or_default();
+        let (control, notification) = if get_class_name(combo) == "ComboBox" {
+            (combo, 5usize) // CBN_EDITCHANGE
+        } else {
+            (edit, 0x0300usize) // EN_CHANGE
+        };
+        let command = (notification << 16) | (GetDlgCtrlID(control) as usize & 0xFFFF);
+        SendMessageTimeoutW(
+            dlg,
+            WM_COMMAND,
+            WPARAM(command),
+            LPARAM(control.0 as isize),
+            MSG_FLAGS,
+            100,
+            None,
+        )
+        .0 != 0
+    }
+}
+
+fn poll_until(interval_ms: u64, timeout_ms: u64, mut condition: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        if condition() {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        sleep(Duration::from_millis(interval_ms).min(remaining));
     }
 }
 
@@ -231,6 +286,10 @@ pub fn shell_view(dlg: HWND) -> HWND {
 }
 
 pub fn navigate_dialog(dlg: HWND, path: &str, is_folder: bool, cancel: Option<Arc<AtomicBool>>) -> bool {
+    if cancel.is_none() && get_foreground_window() != dlg {
+        bring_to_front(dlg, false);
+        poll_until(10, 200, || get_foreground_window() == dlg);
+    }
     let edit = file_name_edit(dlg);
     let mut pid = 0u32;
     let thread = unsafe { GetWindowThreadProcessId(dlg, Some(&mut pid)) };
@@ -256,125 +315,137 @@ pub fn navigate_dialog(dlg: HWND, path: &str, is_folder: bool, cancel: Option<Ar
             && get_class_name(edit) == "Edit"
             && is_name_edit(dlg, edit)
     };
-    let live = || -> bool {
+    let has_foreground = || {
         !cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
             && get_foreground_window() == dlg
-            && same_control()
-            && file_name_edit(dlg) == edit
     };
+    let live = || has_foreground() && same_control() && file_name_edit(dlg) == edit;
 
-    let mut original: Option<String> = None;
-    let mut target: Option<String> = None;
-    let mut restore = false;
-    let mut sent = false;
     let result = (|| -> Option<bool> {
         if !is_absolute_path(path) || !live() {
             return Some(false);
         }
-        let orig = read_text(edit)?;
-        original = Some(orig.clone());
         let p = Path::new(path);
         if !is_folder && !p.is_file() {
             return Some(false);
         }
-        let folder = if is_folder {
-            p.to_path_buf()
-        } else {
-            p.parent()?.to_path_buf()
-        };
+        let folder = if is_folder { p } else { p.parent()? };
         if !folder.is_dir() || started.elapsed().as_millis() > 2000 || !live() {
             return Some(false);
         }
-        let folder_str = folder.to_string_lossy().to_string();
-        let tgt = format!("{}\\", folder_str.trim_end_matches('\\'));
-        target = Some(tgt.clone());
-        let final_text = if is_folder {
-            orig.clone()
-        } else {
-            p.file_name()?.to_string_lossy().to_string()
+        let ok = unsafe { GetDlgItem(dlg, 1).ok() }?;
+        if get_class_name(ok) != "Button" || !is_window_visible(ok) {
+            return Some(false);
+        }
+        let can_submit = || {
+            live()
+                && unsafe { GetDlgItem(dlg, 1).ok() == Some(ok) && IsWindowEnabled(ok).as_bool() }
         };
-        if current_folder(dlg)
-            .as_deref()
-            .is_some_and(|cur| QuickSwitchTracker::same_folder(cur, &folder_str))
-        {
-            if is_folder {
-                return Some(cancel.is_none() && live());
+        let post_ok = |expected: &str| {
+            read_text(edit).as_deref() == Some(expected)
+                && can_submit()
+                && unsafe { PostMessageW(dlg, WM_COMMAND, WPARAM(1), LPARAM(ok.0 as isize)).is_ok() }
+        };
+        let wait_closed = |timeout_ms| poll_until(25, timeout_ms, || !is_dialog_alive(dlg));
+        let folder_str = folder.to_string_lossy();
+        let is_target_folder = || {
+            current_folder(dlg)
+                .as_deref()
+                .is_some_and(|cur| QuickSwitchTracker::same_folder(cur, &folder_str))
+        };
+        let go_to_folder = || -> Option<bool> {
+            let orig = read_text(edit)?;
+            let tgt = format!("{}\\", folder_str.trim_end_matches('\\'));
+            let prev_view = shell_view(dlg);
+            let look_in = || unsafe { GetDlgItem(dlg, 1137) }.ok().and_then(read_text);
+            let look_in_before = look_in();
+            if !live() {
+                return Some(false);
             }
-            return Some(read_text(edit).as_deref() == Some(&orig) && live() && write_text(edit, &final_text));
-        }
-        let ok = unsafe { GetDlgItem(dlg, 1).unwrap_or_default() };
-        let prev_view = shell_view(dlg);
-        if ok.0.is_null()
-            || get_class_name(ok) != "Button"
-            || !unsafe { IsWindowEnabled(ok).as_bool() }
-            || !is_window_visible(ok)
-            || read_text(edit).as_deref() != Some(&orig)
-            || !live()
-        {
-            return Some(false);
-        }
-        restore = true;
-        if !write_text(edit, &tgt) {
-            return Some(false);
-        }
-        if !live()
-            || unsafe { GetDlgItem(dlg, 1).ok() } != Some(ok)
-            || !unsafe { IsWindowEnabled(ok).as_bool() }
-            || read_text(edit).as_deref() != Some(&tgt)
-        {
-            return Some(false);
-        }
-        let mut ignored = 0usize;
-        if unsafe {
-            SendMessageTimeoutW(
-                dlg,
-                WM_COMMAND,
-                WPARAM(1),
-                LPARAM(ok.0 as isize),
-                MSG_FLAGS,
-                500,
-                Some(&mut ignored),
-            )
-        }
-        .0 == 0
-        {
-            return Some(false);
-        }
-        sent = true;
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        if !live() {
-            return Some(false);
-        }
-        let cur = current_folder(dlg);
-        let after = read_text(edit)?;
-        if after != "" && after != tgt && after != orig || !live() {
-            return Some(false);
-        }
-        let next_view = shell_view(dlg);
-        let changed = match cur {
-            Some(ref c) => QuickSwitchTracker::same_folder(c, &folder_str),
-            None => after.is_empty() || (!next_view.0.is_null() && next_view != prev_view),
+
+            let mut reached = false;
+            if write_text_and_notify(dlg, edit, &tgt) && post_ok(&tgt) {
+                poll_until(25, 650, || {
+                    if !has_foreground() || !is_dialog_alive(dlg) {
+                        return true;
+                    }
+                    reached = match current_folder(dlg) {
+                        Some(cur) => QuickSwitchTracker::same_folder(&cur, &folder_str),
+                        None => {
+                            read_text(edit).is_some_and(|text| text != tgt)
+                                || look_in()
+                                    .zip(look_in_before.as_ref())
+                                    .is_some_and(|(after, before)| &after != before)
+                                || shell_view(dlg) != prev_view
+                        }
+                    };
+                    reached
+                });
+            }
+
+            if live() {
+                let after = read_text(edit);
+                let restore_empty = reached && !orig.is_empty() && after.as_deref() == Some("");
+                let restore_target = !reached && orig != tgt && after.as_deref() == Some(&tgt);
+                if restore_empty || restore_target {
+                    let _ = write_text_and_notify(dlg, edit, &orig);
+                }
+            }
+            Some(reached)
         };
-        if !changed || read_text(edit).as_deref() != Some(&after) || !live() {
-            return Some(false);
+
+        if is_folder {
+            return if is_target_folder() {
+                Some(cancel.is_none() && live())
+            } else {
+                go_to_folder()
+            };
         }
-        if after != final_text && !write_text(edit, &final_text) {
-            return Some(false);
+
+        let file_name = p.file_name()?.to_string_lossy();
+        let ok_text = read_text(ok).unwrap_or_default();
+        let dlg_title = read_text(dlg).unwrap_or_default();
+        let is_save = is_save_dialog_label(&ok_text, &dlg_title);
+        if is_save {
+            let in_folder = is_target_folder() || go_to_folder()?;
+            return Some(in_folder && live() && write_text_and_notify(dlg, edit, &file_name));
         }
-        restore = false;
-        Some(true)
+
+        if live() && write_text_and_notify(dlg, edit, path) && post_ok(path) && wait_closed(450) {
+            return Some(true);
+        }
+        if is_dialog_alive(dlg)
+            && read_text(edit).as_deref() == Some(path)
+            && can_submit()
+            && unsafe { PostMessageW(ok, BM_CLICK, WPARAM(0), LPARAM(0)).is_ok() }
+            && wait_closed(350)
+        {
+            return Some(true);
+        }
+        if !is_dialog_alive(dlg) {
+            return Some(true);
+        }
+        if !live() {
+            return Some(!is_dialog_alive(dlg));
+        }
+        let mut jumped = false;
+        if !is_target_folder() {
+            jumped = go_to_folder()?;
+            if !jumped {
+                return Some(!is_dialog_alive(dlg));
+            }
+        }
+        if live()
+            && write_text_and_notify(dlg, edit, &file_name)
+            && post_ok(&file_name)
+            && wait_closed(350)
+        {
+            return Some(true);
+        }
+        Some(jumped || !is_dialog_alive(dlg) || read_text(edit).as_deref() == Some(&file_name))
     })()
     .unwrap_or(false);
 
-    if restore && same_control() {
-        if let (Some(orig), Some(tgt)) = (original.as_deref(), target.as_deref()) {
-            if let Some(text) = read_text(edit) {
-                if (text == tgt || (sent && text.is_empty())) && text != orig {
-                    let _ = write_text(edit, orig);
-                }
-            }
-        }
-    }
     NAV_BUSY.store(false, Ordering::SeqCst);
     result
 }
@@ -509,7 +580,8 @@ impl FileDialogWatcher {
             self.explorer = HWND::default();
             self.tracked = fg;
             if let Some(req) = self.tracker.observe(QuickSwitchWindow::FileDialog, fg.0 as isize, "", now_ms) {
-                if navigate_dialog(HWND(req.dialog as *mut _), &req.path, true, None) {
+                let cancel = Arc::new(AtomicBool::new(false));
+                if navigate_dialog(HWND(req.dialog as *mut _), &req.path, true, Some(cancel)) {
                     switched_folder = Some(req.path);
                 }
             }

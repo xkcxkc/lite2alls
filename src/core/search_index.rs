@@ -1,10 +1,10 @@
 //! L2SI 紧凑索引、Windows 目录枚举与多根广度优先调度。
-use super::{models::SearchSettings, pinyin, store};
+use super::{models::{new_id, SearchSettings}, pinyin};
 use chrono::{DateTime, Utc};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     env, fs,
-    io::{self, Error, ErrorKind},
+    io::{self, BufReader, BufWriter, Error, ErrorKind, Read, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -91,29 +91,116 @@ impl Entry {
 }
 
 #[derive(Clone, Default)]
-struct Pool(Vec<u8>);
+struct Pool {
+    blocks: Vec<Vec<u8>>,
+    used: usize,
+}
 impl Pool {
+    fn len(&self) -> usize {
+        self.used
+    }
+    fn capacity_bytes(&self) -> usize {
+        self.blocks.iter().map(Vec::capacity).sum::<usize>()
+            + self.blocks.capacity() * std::mem::size_of::<Vec<u8>>()
+    }
     fn append(&mut self, s: &str) -> io::Result<u32> {
-        let len = self.0.len();
-        // 原版按 1 MiB 分块，记录不能跨块，块尾空隙也写入缓存。
-        let pos = if len % BLOCK + s.len() > BLOCK {
-            len.next_multiple_of(BLOCK)
-        } else {
-            len
-        };
-        if pos + s.len() > i32::MAX as usize {
+        let src = s.as_bytes();
+        if src.len() > BLOCK {
             return Err(invalid());
         }
-        self.0.resize(pos, 0);
-        self.0.extend_from_slice(s.as_bytes());
+        // 原版按 1 MiB 分块，记录不能跨块，块尾空隙以 0 写入缓存。
+        let rem = self.used % BLOCK;
+        let pos = if rem != 0 && rem + src.len() > BLOCK {
+            self.used.next_multiple_of(BLOCK)
+        } else {
+            self.used
+        };
+        let end = pos.checked_add(src.len()).ok_or_else(invalid)?;
+        if end > i32::MAX as usize {
+            return Err(invalid());
+        }
+        if !src.is_empty() {
+            let block_idx = pos / BLOCK;
+            while self.blocks.len() <= block_idx {
+                self.blocks.push(vec![0u8; BLOCK]);
+            }
+            let off = pos % BLOCK;
+            self.blocks[block_idx][off..off + src.len()].copy_from_slice(src);
+            self.used = end;
+        }
         Ok(pos as u32)
     }
-    fn get(&self, pos: u32, len: usize) -> Option<&str> {
+    fn truncate(&mut self, new_used: usize) {
+        if new_used >= self.used {
+            return;
+        }
+        let keep = new_used.div_ceil(BLOCK);
+        self.blocks.truncate(keep);
+        let rem = new_used % BLOCK;
+        if rem != 0 {
+            if let Some(last) = self.blocks.last_mut() {
+                last[rem..].fill(0);
+            }
+        }
+        self.used = new_used;
+    }
+    fn get_bytes(&self, pos: u32, len: usize) -> Option<&[u8]> {
         let start = pos as usize;
-        if start % BLOCK + len > BLOCK {
+        let end = start.checked_add(len)?;
+        if end > self.used {
             return None;
         }
-        std::str::from_utf8(self.0.get(start..start + len)?).ok()
+        if len == 0 {
+            return Some(&[]);
+        }
+        let off = start % BLOCK;
+        if off.checked_add(len)? > BLOCK {
+            return None;
+        }
+        self.blocks.get(start / BLOCK)?.get(off..off + len)
+    }
+    fn get(&self, pos: u32, len: usize) -> Option<&str> {
+        std::str::from_utf8(self.get_bytes(pos, len)?).ok()
+    }
+    fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        let used_i32 = i32::try_from(self.used).map_err(|_| invalid())?;
+        w.write_all(&used_i32.to_le_bytes())?;
+        let mut left = self.used;
+        for block in &self.blocks {
+            if left == 0 {
+                break;
+            }
+            let chunk = left.min(BLOCK);
+            w.write_all(&block[..chunk])?;
+            left -= chunk;
+        }
+        if left != 0 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    fn read_from(r: &mut impl Read, remaining: &mut u64) -> io::Result<Self> {
+        if *remaining < 4 {
+            return Err(invalid());
+        }
+        let mut word = [0u8; 4];
+        r.read_exact(&mut word)?;
+        *remaining -= 4;
+        let used = usize::try_from(i32::from_le_bytes(word)).map_err(|_| invalid())?;
+        if used as u64 > *remaining {
+            return Err(invalid());
+        }
+        let mut blocks = Vec::with_capacity(used.div_ceil(BLOCK));
+        let mut left = used;
+        while left > 0 {
+            let chunk = left.min(BLOCK);
+            let mut block = vec![0u8; BLOCK];
+            r.read_exact(&mut block[..chunk])?;
+            blocks.push(block);
+            left -= chunk;
+        }
+        *remaining -= used as u64;
+        Ok(Self { blocks, used })
     }
 }
 
@@ -128,6 +215,7 @@ pub struct CompactFileIndex {
     slots: Vec<i32>,
     occupied: usize,
     files: usize,
+    sealed: bool,
 }
 
 impl CompactFileIndex {
@@ -146,11 +234,27 @@ impl CompactFileIndex {
     pub fn needs_compaction(&self) -> bool {
         self.entries.len() - self.files - self.folders.len() > 4096.max(self.entries.len() / 4)
     }
+    pub fn compact_capacity(&mut self) {
+        let target = self.entries.len().saturating_add(4096);
+        if self.entries.capacity() > self.entries.len().saturating_add(8192) {
+            self.entries.shrink_to(target);
+        }
+        self.sealed = true;
+    }
+    pub fn contains_file(&self, path: &str) -> bool {
+        self.find(path).is_some_and(|id| !self.entry(id).directory())
+    }
+    fn push_entry(&mut self, e: Entry) {
+        if self.sealed && self.entries.len() == self.entries.capacity() && self.entries.len() >= 65_536 {
+            self.entries.reserve_exact(4096);
+        }
+        self.entries.push(e);
+    }
     pub fn estimated_memory_bytes(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<Entry>()
             + 4 * self.slots.capacity()
-            + self.names.0.capacity()
-            + self.initials.0.capacity()
+            + self.names.capacity_bytes()
+            + self.initials.capacity_bytes()
             + self.folder_bytes
             + self.folders.capacity() * std::mem::size_of::<(String, i32)>()
     }
@@ -160,10 +264,14 @@ impl CompactFileIndex {
             .expect("名称已校验")
     }
     pub(super) fn name_bytes(&self, e: Entry) -> &[u8] {
-        &self.names.0[e.offset as usize..e.offset as usize + e.length as usize]
+        self.names
+            .get_bytes(e.offset, e.length as usize)
+            .expect("名称已校验")
     }
     pub(super) fn py(&self, e: Entry) -> &[u8] {
-        &self.initials.0[e.py_offset as usize..e.py_offset as usize + e.py_len as usize]
+        self.initials
+            .get_bytes(e.py_offset, e.py_len as usize)
+            .expect("拼音已校验")
     }
     pub(super) fn entry(&self, id: i32) -> Entry {
         self.entries[id as usize]
@@ -346,7 +454,7 @@ impl CompactFileIndex {
             self.file(parent, name)
         };
         if let Some(id) = existing {
-            self.names.0.truncate(offset as usize);
+            self.names.truncate(offset as usize);
             self.entries[id as usize].modified = modified;
             return Ok(id);
         }
@@ -370,7 +478,7 @@ impl CompactFileIndex {
             }
         }
         let id = self.entries.len() as i32;
-        self.entries.push(e);
+        self.push_entry(e);
         self.register(id)?;
         Ok(id)
     }
@@ -424,8 +532,8 @@ impl CompactFileIndex {
                 }
             }
             if dst.len() > u16::MAX as usize
-                || self.names.0.len() + BLOCK + dst.len() > i32::MAX as usize
-                || self.initials.0.len() + BLOCK + dst.len() > i32::MAX as usize
+                || self.names.len() + BLOCK + dst.len() > i32::MAX as usize
+                || self.initials.len() + BLOCK + dst.len() > i32::MAX as usize
             {
                 return Err(invalid());
             }
@@ -455,7 +563,7 @@ impl CompactFileIndex {
                 e.parent = parent;
                 e.depth = self.entry(parent).depth.saturating_add(1);
                 next = self.entries.len() as i32;
-                self.entries.push(e);
+                self.push_entry(e);
                 self.register(next)?;
             }
             if e.directory() {
@@ -470,50 +578,56 @@ impl CompactFileIndex {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = Vec::with_capacity(
-            25 + fingerprint.len()
-                + self.names.0.len()
-                + self.initials.0.len()
-                + 19 * self.entries.len(),
-        );
-        out.extend(HEADER);
-        let mut len = fingerprint.len();
-        while len >= 128 {
-            out.push(len as u8 | 128);
-            len >>= 7;
+        let tmp = path.with_file_name(format!("{}.tmp", new_id()));
+        let res = (|| -> io::Result<()> {
+            let file = fs::File::create_new(&tmp)?;
+            let mut w = BufWriter::with_capacity(65_536, file);
+            w.write_all(HEADER)?;
+            let mut len = fingerprint.len();
+            while len >= 128 {
+                w.write_all(&[len as u8 | 128])?;
+                len >>= 7;
+            }
+            w.write_all(&[len as u8])?;
+            w.write_all(fingerprint.as_bytes())?;
+            self.names.write_to(&mut w)?;
+            self.initials.write_to(&mut w)?;
+            let count = i32::try_from(self.entries.len()).map_err(|_| invalid())?;
+            w.write_all(&count.to_le_bytes())?;
+            let mut rec = [0u8; 19];
+            for e in &self.entries {
+                rec[0..4].copy_from_slice(&e.parent.to_le_bytes());
+                rec[4..8].copy_from_slice(&e.offset.to_le_bytes());
+                rec[8..10].copy_from_slice(&e.length.to_le_bytes());
+                rec[10..14].copy_from_slice(&e.py_offset.to_le_bytes());
+                rec[14] = e.py_len;
+                rec[15] = e.flags;
+                rec[16] = e.depth;
+                rec[17..19].copy_from_slice(&e.modified.to_le_bytes());
+                w.write_all(&rec)?;
+            }
+            w.flush()?;
+            let file = w.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp, &path)
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        out.push(len as u8);
-        out.extend(fingerprint.as_bytes());
-        for pool in [&self.names, &self.initials] {
-            out.extend((pool.0.len() as i32).to_le_bytes());
-            out.extend(&pool.0);
-        }
-        out.extend((self.entries.len() as i32).to_le_bytes());
-        for e in &self.entries {
-            out.extend(e.parent.to_le_bytes());
-            out.extend(e.offset.to_le_bytes());
-            out.extend(e.length.to_le_bytes());
-            out.extend(e.py_offset.to_le_bytes());
-            out.extend([e.py_len, e.flags, e.depth]);
-            out.extend(e.modified.to_le_bytes());
-        }
-        store::publish(&path, &out)
+        res
     }
     pub fn try_load_binary(&mut self, path: impl AsRef<Path>, expected: &str) -> bool {
-        use std::io::Read;
         const MAX_CACHE: u64 = 1 << 30;
-        let load = || {
+        let load = || -> io::Result<Self> {
             let f = fs::File::open(path)?;
             let size = f.metadata()?.len();
             if size > MAX_CACHE {
                 return Err(invalid());
             }
-            let mut bytes = Vec::with_capacity(size as usize);
-            f.take(size + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 != size {
-                return Err(invalid());
-            }
-            Self::decode(&bytes, expected)
+            let mut remaining = size;
+            let mut r = BufReader::with_capacity(65_536, f.take(size.saturating_add(1)));
+            Self::decode_stream(&mut r, &mut remaining, expected)
         };
         match load() {
             Ok(index) => {
@@ -523,44 +637,70 @@ impl CompactFileIndex {
             Err(_) => false,
         }
     }
-    fn decode(bytes: &[u8], expected: &str) -> io::Result<Self> {
-        let (fp, mut rest) = header(bytes)?;
+    fn decode_stream(r: &mut impl Read, remaining: &mut u64, expected: &str) -> io::Result<Self> {
+        if *remaining < 8 {
+            return Err(invalid());
+        }
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        *remaining -= 8;
+        if &magic != HEADER {
+            return Err(invalid());
+        }
+        let mut fp_len = 0usize;
+        let mut found = false;
+        for shift in (0..35).step_by(7) {
+            if *remaining == 0 {
+                return Err(invalid());
+            }
+            let mut byte = [0u8; 1];
+            r.read_exact(&mut byte)?;
+            *remaining -= 1;
+            if shift == 28 && byte[0] > 7 {
+                return Err(invalid());
+            }
+            fp_len |= ((byte[0] & 127) as usize) << shift;
+            if byte[0] < 128 {
+                found = true;
+                break;
+            }
+        }
+        if !found || fp_len > (1 << 20) || (fp_len as u64) > *remaining {
+            return Err(invalid());
+        }
+        let mut fp_bytes = vec![0u8; fp_len];
+        r.read_exact(&mut fp_bytes)?;
+        *remaining -= fp_len as u64;
+        let fp = std::str::from_utf8(&fp_bytes).map_err(|_| invalid())?;
         if fp != expected {
             return Err(invalid());
         }
-        fn count(rest: &mut &[u8]) -> io::Result<usize> {
-            let (word, tail) = rest.split_at_checked(4).ok_or_else(invalid)?;
-            *rest = tail;
-            usize::try_from(i32::from_le_bytes(word.try_into().unwrap())).map_err(|_| invalid())
-        }
-        fn pool(rest: &mut &[u8]) -> io::Result<Pool> {
-            let size = count(rest)?;
-            let (data, tail) = rest.split_at_checked(size).ok_or_else(invalid)?;
-            *rest = tail;
-            Ok(Pool(data.to_vec()))
-        }
-        let names = pool(&mut rest)?;
-        let initials = pool(&mut rest)?;
-        let n = count(&mut rest)?;
-        if n.checked_mul(19) != Some(rest.len()) {
+
+        let names = Pool::read_from(r, remaining)?;
+        let initials = Pool::read_from(r, remaining)?;
+        if *remaining < 4 {
             return Err(invalid());
         }
-        // 一次性预留有效文件所需的槽位，避免载入大缓存时反复重算散列。
-        let files = rest
-            .chunks_exact(19)
-            .filter(|b| b[15] & (DIRECTORY | DELETED) == 0)
-            .count();
-        let capacity = (files * 4).div_ceil(3).next_power_of_two().max(16);
+        let mut word = [0u8; 4];
+        r.read_exact(&mut word)?;
+        *remaining -= 4;
+        let n = usize::try_from(i32::from_le_bytes(word)).map_err(|_| invalid())?;
+        if (n as u64).checked_mul(19) != Some(*remaining) {
+            return Err(invalid());
+        }
+
         let mut index = Self {
             names,
             initials,
-            entries: Vec::with_capacity(n),
-            slots: vec![0; capacity],
+            entries: Vec::with_capacity(n.saturating_add(4096)),
             ..Self::default()
         };
         // 深度字段到 255 就饱和，不能用于限制恶意父链造成的路径展开。
         let mut path_lengths: Vec<u16> = Vec::with_capacity(n);
-        for (id, b) in rest.chunks_exact(19).enumerate() {
+        let mut live_files = 0usize;
+        let mut b = [0u8; 19];
+        for id in 0..n {
+            r.read_exact(&mut b)?;
             let e = Entry {
                 parent: i32::from_le_bytes(b[0..4].try_into().unwrap()),
                 offset: u32::from_le_bytes(b[4..8].try_into().unwrap()),
@@ -609,8 +749,38 @@ impl CompactFileIndex {
             }
             path_lengths.push(length as u16);
             index.entries.push(e);
-            index.register(id as i32)?;
+            if !e.deleted() {
+                if e.directory() {
+                    let path = path_key(&index.get_full_path(id as i32));
+                    index.folder_bytes += path.len();
+                    if index.folders.insert(path, id as i32).is_some() {
+                        return Err(invalid());
+                    }
+                } else {
+                    live_files += 1;
+                }
+            }
         }
+        // 严格确认 EOF（防止尾随多余字节）。
+        let mut extra = [0u8; 1];
+        if r.read(&mut extra)? != 0 {
+            return Err(invalid());
+        }
+        drop(path_lengths);
+
+        // 第二遍一次性预留有效文件所需的槽位，避免载入大缓存时反复重算散列。
+        let capacity = (live_files * 4).div_ceil(3).next_power_of_two().max(16);
+        index.slots = vec![0; capacity];
+        index.occupied = 0;
+        index.files = 0;
+        for id in 0..index.entries.len() {
+            let e = index.entries[id];
+            if !e.deleted() && !e.directory() {
+                index.insert_slot(id as i32)?;
+                index.files += 1;
+            }
+        }
+        index.sealed = true;
         Ok(index)
     }
 }

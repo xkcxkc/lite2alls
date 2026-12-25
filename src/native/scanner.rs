@@ -53,16 +53,36 @@ pub struct SearchIndexStatus {
     pub truncated: bool,
 }
 
+pub type SharedFileIndex = Arc<RwLock<CompactFileIndex>>;
+
 pub fn within_root(path: &str, root: &str) -> bool {
     let p_len = path.len();
     let r_len = root.len();
-    if p_len < r_len {
+    if p_len < r_len || !path.is_char_boundary(r_len) {
         return false;
     }
     if !path[..r_len].eq_ignore_ascii_case(root) {
         return false;
     }
     p_len == r_len || root.ends_with('\\') || path.as_bytes().get(r_len) == Some(&b'\\')
+}
+
+pub fn has_excluded_parent(root: &str, path: &str, settings: &SearchSettings) -> bool {
+    if !within_root(path, root) {
+        return true;
+    }
+    let mut start = root.len();
+    if path.as_bytes().get(start) == Some(&b'\\') {
+        start += 1;
+    }
+    while let Some(rel_end) = path[start..].find('\\') {
+        let seg = &path[start..start + rel_end];
+        if settings.is_excluded_directory(seg) {
+            return true;
+        }
+        start += rel_end + 1;
+    }
+    false
 }
 
 pub fn normalize_root(raw: &str) -> Option<String> {
@@ -372,7 +392,7 @@ struct PendingChange {
 struct ProviderInner {
     cache_path: PathBuf,
     settings: RwLock<Option<SearchSettings>>,
-    snapshot: RwLock<Arc<CompactFileIndex>>,
+    snapshot: RwLock<SharedFileIndex>,
     status: RwLock<SearchIndexStatus>,
     session_id: AtomicU64,
     cancel_flag: Mutex<Arc<AtomicBool>>,
@@ -395,7 +415,7 @@ impl DirectoryIndexProvider {
             inner: Arc::new(ProviderInner {
                 cache_path: paths.search_index_path.clone(),
                 settings: RwLock::new(None),
-                snapshot: RwLock::new(Arc::new(CompactFileIndex::new())),
+                snapshot: RwLock::new(Arc::new(RwLock::new(CompactFileIndex::new()))),
                 status: RwLock::new(status),
                 session_id: AtomicU64::new(0),
                 cancel_flag: Mutex::new(Arc::new(AtomicBool::new(false))),
@@ -419,12 +439,12 @@ impl DirectoryIndexProvider {
         }
     }
 
-    pub fn snapshot(&self) -> Arc<CompactFileIndex> {
+    pub fn snapshot(&self) -> SharedFileIndex {
         self.inner
             .snapshot
             .read()
             .map(|g| g.clone())
-            .unwrap_or_else(|_| Arc::new(CompactFileIndex::new()))
+            .unwrap_or_else(|_| Arc::new(RwLock::new(CompactFileIndex::new())))
     }
 
     pub fn status(&self) -> SearchIndexStatus {
@@ -449,8 +469,12 @@ impl DirectoryIndexProvider {
     }
 
     fn cancel_current(&self) -> Arc<AtomicBool> {
+        Self::cancel_current_inner(&self.inner)
+    }
+
+    fn cancel_current_inner(inner: &ProviderInner) -> Arc<AtomicBool> {
         let next = Arc::new(AtomicBool::new(false));
-        if let Ok(mut g) = self.inner.cancel_flag.lock() {
+        if let Ok(mut g) = inner.cancel_flag.lock() {
             g.store(true, Ordering::Release);
             *g = next.clone();
         }
@@ -474,11 +498,15 @@ impl DirectoryIndexProvider {
     }
 
     fn restart(&self, next: Option<SearchSettings>, force: bool) {
-        if self.inner.disposed.load(Ordering::Acquire) {
+        Self::restart_inner(&self.inner, next, force);
+    }
+
+    fn restart_inner(inner: &Arc<ProviderInner>, next: Option<SearchSettings>, force: bool) {
+        if inner.disposed.load(Ordering::Acquire) {
             return;
         }
         let cfg = {
-            let mut g = self.inner.settings.write().unwrap();
+            let mut g = inner.settings.write().unwrap();
             if let Some(n) = next {
                 if !force {
                     if let Some(ref prev) = *g {
@@ -502,31 +530,31 @@ impl DirectoryIndexProvider {
             }
         };
 
-        let cancel = self.cancel_current();
-        let session = self.inner.session_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancel = Self::cancel_current_inner(inner);
+        let session = inner.session_id.fetch_add(1, Ordering::AcqRel) + 1;
         if !cfg.enabled {
-            if let Ok(mut s) = self.inner.snapshot.write() {
-                *s = Arc::new(CompactFileIndex::new());
+            if let Ok(mut s) = inner.snapshot.write() {
+                *s = Arc::new(RwLock::new(CompactFileIndex::new()));
             }
-            if let Ok(mut st) = self.inner.status.write() {
+            if let Ok(mut st) = inner.status.write() {
                 *st = SearchIndexStatus {
                     provider_name: "DirectoryScanner".into(),
                     enabled: false,
                     ..Default::default()
                 };
             }
-            Self::emit_status(&self.inner);
+            Self::emit_status(inner);
             return;
         }
 
-        if let Ok(mut st) = self.inner.status.write() {
+        if let Ok(mut st) = inner.status.write() {
             st.enabled = true;
             st.scanning = true;
             st.error = None;
         }
-        Self::emit_status(&self.inner);
+        Self::emit_status(inner);
 
-        let inner = self.inner.clone();
+        let inner = inner.clone();
         let _ = std::thread::Builder::new()
             .name("Lite2alls.DirectoryScanner".into())
             .spawn(move || Self::build_session(inner, cfg, session, cancel));
@@ -560,7 +588,11 @@ impl DirectoryIndexProvider {
         );
 
         // Load cached search.idx for instant results while rescanning
-        if inner.snapshot.read().is_ok_and(|g| g.empty()) {
+        if inner
+            .snapshot
+            .read()
+            .is_ok_and(|g| g.read().is_ok_and(|i| i.empty()))
+        {
             let mut cached = CompactFileIndex::new();
             if cached.try_load_binary(&inner.cache_path, &fingerprint) {
                 if inner.session_id.load(Ordering::Acquire) == session && !cancel.load(Ordering::Acquire) {
@@ -568,7 +600,7 @@ impl DirectoryIndexProvider {
                     let dc = cached.folder_count();
                     let mem = cached.estimated_memory_bytes();
                     if let Ok(mut snap) = inner.snapshot.write() {
-                        *snap = Arc::new(cached);
+                        *snap = Arc::new(RwLock::new(cached));
                     }
                     if let Ok(mut st) = inner.status.write() {
                         st.has_snapshot = true;
@@ -587,9 +619,10 @@ impl DirectoryIndexProvider {
             let r = root.clone();
             let c_flag = cancel.clone();
             let ch_q = changes.clone();
+            let watch_cfg = cfg.clone();
             let _ = std::thread::Builder::new()
                 .name("Lite2alls.DirWatcher".into())
-                .spawn(move || Self::watch_root(r, c_flag, ch_q));
+                .spawn(move || Self::watch_root(r, c_flag, ch_q, watch_cfg));
         }
 
         let inner_prog = inner.clone();
@@ -617,13 +650,19 @@ impl DirectoryIndexProvider {
             }
         }
 
-        let _ = fresh.save_binary(&inner.cache_path, &fingerprint);
+        fresh.compact_capacity();
         let fc = fresh.file_count();
         let dc = fresh.folder_count();
         let mem = fresh.estimated_memory_bytes();
-        let arc_fresh = Arc::new(fresh);
+        // 直接 move 进 snapshot，立即释放旧缓存快照，绝不在监听循环中保留局部 Arc 副本。
         if let Ok(mut snap) = inner.snapshot.write() {
-            *snap = arc_fresh.clone();
+            *snap = Arc::new(RwLock::new(fresh));
+        }
+        // 在旧快照释放后，短暂借用读锁流式写盘（零整库复制）。
+        if let Some(active) = inner.snapshot.read().ok().map(|g| g.clone()) {
+            if let Ok(guard) = active.read() {
+                let _ = guard.save_binary(&inner.cache_path, &fingerprint);
+            }
         }
         if let Ok(mut st) = inner.status.write() {
             st.scanning = false;
@@ -637,7 +676,8 @@ impl DirectoryIndexProvider {
         }
         Self::emit_status(&inner);
 
-        // Keep polling watcher queue for live incremental updates
+        // Keep polling watcher queue for live in-place incremental updates
+        let mut compaction_scheduled = false;
         while !cancel.load(Ordering::Acquire) && inner.session_id.load(Ordering::Acquire) == session {
             std::thread::sleep(Duration::from_millis(800));
             let batch: Vec<PendingChange> = changes
@@ -648,20 +688,26 @@ impl DirectoryIndexProvider {
             if batch.is_empty() {
                 continue;
             }
-            let mut next_idx: CompactFileIndex = (**inner.snapshot.read().unwrap()).clone();
-            let mut changed = false;
-            for ev in batch {
-                if Self::apply_change(&mut next_idx, &ev, &cfg) {
-                    changed = true;
+            let Some(active) = inner.snapshot.read().ok().map(|g| g.clone()) else {
+                continue;
+            };
+            let (changed, fc, dc, mem, needs_compact) = {
+                let mut idx = active.write().unwrap_or_else(|e| e.into_inner());
+                let mut changed = false;
+                for ev in batch {
+                    if Self::apply_change(&mut idx, &ev, &cfg) {
+                        changed = true;
+                    }
                 }
-            }
+                (
+                    changed,
+                    idx.file_count(),
+                    idx.folder_count(),
+                    idx.estimated_memory_bytes(),
+                    idx.needs_compaction(),
+                )
+            };
             if changed && inner.session_id.load(Ordering::Acquire) == session {
-                let fc = next_idx.file_count();
-                let dc = next_idx.folder_count();
-                let mem = next_idx.estimated_memory_bytes();
-                if let Ok(mut snap) = inner.snapshot.write() {
-                    *snap = Arc::new(next_idx);
-                }
                 if let Ok(mut st) = inner.status.write() {
                     st.file_count = fc;
                     st.folder_count = dc;
@@ -669,45 +715,90 @@ impl DirectoryIndexProvider {
                 }
                 Self::emit_status(&inner);
             }
+            if needs_compact && !compaction_scheduled && inner.session_id.load(Ordering::Acquire) == session {
+                compaction_scheduled = true;
+                let inner_c = inner.clone();
+                let cancel_c = cancel.clone();
+                let _ = std::thread::Builder::new()
+                    .name("Lite2alls.IndexCompact".into())
+                    .spawn(move || {
+                        for _ in 0..50 {
+                            if cancel_c.load(Ordering::Acquire) || inner_c.disposed.load(Ordering::Acquire) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        if inner_c.session_id.load(Ordering::Acquire) == session {
+                            Self::restart_inner(&inner_c, None, true);
+                        }
+                    });
+            }
         }
         let _ = Self::emit_log;
     }
 
     fn apply_change(index: &mut CompactFileIndex, ev: &PendingChange, cfg: &SearchSettings) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        let max_files = if cfg.max_indexed_files > 0 {
+            cfg.max_indexed_files as usize
+        } else {
+            usize::MAX
+        };
+        let can_index_new = |newp: &str| -> Option<bool> {
+            if has_excluded_parent(&ev.root, newp, cfg) {
+                return None;
+            }
+            let meta = std::fs::metadata(newp).ok()?;
+            let attrs = meta.file_attributes();
+            if !cfg.show_hidden && (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                return None;
+            }
+            let is_dir = meta.is_dir();
+            if is_dir
+                && cfg.is_excluded_directory(
+                    Path::new(newp).file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                )
+            {
+                return None;
+            }
+            if !is_dir && index.file_count() >= max_files && !index.contains_file(newp) {
+                return None;
+            }
+            Some(is_dir)
+        };
         match (&ev.old_path, &ev.new_path) {
             (Some(old), None) => index.mark_deleted(old),
             (Some(old), Some(newp)) => {
-                if index.rename_entry(old, newp) {
-                    true
-                } else {
-                    index.mark_deleted(old);
-                    if let Ok(meta) = std::fs::metadata(newp) {
-                        let is_dir = meta.is_dir();
-                        if !is_dir || !cfg.is_excluded_directory(Path::new(newp).file_name().and_then(|s| s.to_str()).unwrap_or("")) {
-                            let _ = index.add_path(newp, is_dir, Utc::now());
-                            return true;
-                        }
+                if let Some(is_dir) = can_index_new(newp) {
+                    if index.rename_entry(old, newp) {
+                        true
+                    } else {
+                        index.mark_deleted(old);
+                        let _ = index.add_path(newp, is_dir, Utc::now());
+                        true
                     }
-                    false
+                } else {
+                    index.mark_deleted(old)
                 }
             }
             (None, Some(newp)) => {
-                let _ = &ev.root;
-                if let Ok(meta) = std::fs::metadata(newp) {
-                    let is_dir = meta.is_dir();
-                    if is_dir && cfg.is_excluded_directory(Path::new(newp).file_name().and_then(|s| s.to_str()).unwrap_or("")) {
-                        return false;
-                    }
+                if let Some(is_dir) = can_index_new(newp) {
                     let _ = index.add_path(newp, is_dir, Utc::now());
-                    return true;
+                    true
+                } else {
+                    false
                 }
-                false
             }
             _ => false,
         }
     }
 
-    fn watch_root(root: String, cancel: Arc<AtomicBool>, queue: Arc<Mutex<VecDeque<PendingChange>>>) {
+    fn watch_root(
+        root: String,
+        cancel: Arc<AtomicBool>,
+        queue: Arc<Mutex<VecDeque<PendingChange>>>,
+        settings: SearchSettings,
+    ) {
         let w_root = to_wide_null(&root);
         let dir_handle = unsafe {
             CreateFileW(
@@ -762,31 +853,52 @@ impl DirectoryIndexProvider {
                     format!("{root}\\{rel}")
                 };
 
-                if let Ok(mut q) = queue.lock() {
-                    if q.len() < 4096 {
-                        match info.Action {
-                            FILE_ACTION_ADDED => q.push_back(PendingChange {
-                                root: root.clone(),
-                                old_path: None,
-                                new_path: Some(full),
-                            }),
-                            FILE_ACTION_REMOVED => q.push_back(PendingChange {
-                                root: root.clone(),
-                                old_path: Some(full),
-                                new_path: None,
-                            }),
-                            FILE_ACTION_RENAMED_OLD_NAME => pending_old = Some(full),
-                            FILE_ACTION_RENAMED_NEW_NAME => {
-                                let old = pending_old.take();
-                                q.push_back(PendingChange {
-                                    root: root.clone(),
-                                    old_path: old,
-                                    new_path: Some(full),
-                                });
+                match info.Action {
+                    FILE_ACTION_ADDED => {
+                        if !has_excluded_parent(&root, &full, &settings) {
+                            if let Ok(mut q) = queue.lock() {
+                                if q.len() < 4096 {
+                                    q.push_back(PendingChange {
+                                        root: root.clone(),
+                                        old_path: None,
+                                        new_path: Some(full),
+                                    });
+                                }
                             }
-                            _ => {}
                         }
                     }
+                    FILE_ACTION_REMOVED => {
+                        if !has_excluded_parent(&root, &full, &settings) {
+                            if let Ok(mut q) = queue.lock() {
+                                if q.len() < 4096 {
+                                    q.push_back(PendingChange {
+                                        root: root.clone(),
+                                        old_path: Some(full),
+                                        new_path: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    FILE_ACTION_RENAMED_OLD_NAME => pending_old = Some(full),
+                    FILE_ACTION_RENAMED_NEW_NAME => {
+                        let old = pending_old
+                            .take()
+                            .filter(|p| !has_excluded_parent(&root, p, &settings));
+                        let new_p = (!has_excluded_parent(&root, &full, &settings)).then_some(full);
+                        if old.is_some() || new_p.is_some() {
+                            if let Ok(mut q) = queue.lock() {
+                                if q.len() < 4096 {
+                                    q.push_back(PendingChange {
+                                        root: root.clone(),
+                                        old_path: old,
+                                        new_path: new_p,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 if info.NextEntryOffset == 0 {
                     break;

@@ -3,9 +3,14 @@ use crate::core::paths::AppPaths;
 use crate::core::search_engine::SearchQueryEngine;
 use crate::core::search_index::CompactFileIndex;
 use crate::core::store::AtomicConfigStore;
+use crate::host::launcher_host::{LauncherCallbacks, LauncherHost};
+use crate::host::peek_host::{PeekCallbacks, PeekHost};
 use crate::host::resources::Lite2allsResources;
+use crate::host::search_host::{SearchCallbacks, SearchHost};
+use crate::host::settings_host::{SettingsCallbacks, SettingsHost};
 use crate::host::webview::{
-    check_webview2_runtime, set_resource_response, WebViewHost,
+    active_webview_env_count, active_webview_lease_count, check_webview2_runtime,
+    set_resource_response_from_resp, CoreWebView2Color, WebViewHost,
 };
 use crate::native::backdrop::{BackdropCapture, ScreenRect};
 use crate::native::icons::{extract_search_icon_png, ShellIconExtractor};
@@ -13,7 +18,7 @@ use crate::native::ipc::SingleInstanceIpc;
 use crate::native::launcher::has_lnk_run_as_user;
 use crate::native::overlay::{GestureHudWindow, TrailOverlayWindow};
 use crate::native::scanner::DirectoryIndexProvider;
-use crate::native::win32::{get_module_handle, to_wide_null};
+use crate::native::win32::{get_module_handle, get_window_rect, to_wide_null, window_ex_style, window_style};
 use chrono::Utc;
 use std::cell::RefCell;
 use std::fs;
@@ -22,12 +27,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::FindResourceW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, LoadIconW, PeekMessageW,
-    RegisterClassW, TranslateMessage, MSG, PM_REMOVE, WNDCLASSW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, LoadIconW,
+    PeekMessageW, RegisterClassW, TranslateMessage, MSG, PM_REMOVE, WNDCLASSW, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
 };
 
 fn temp_test_root(tag: &str) -> PathBuf {
@@ -156,15 +162,15 @@ pub fn run_self_test() -> i32 {
         let provider = DirectoryIndexProvider::new(&test_paths);
         provider.start(st.search.clone());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while (provider.status().scanning || provider.snapshot().file_count() < 1) && Instant::now() < deadline {
+        while (provider.status().scanning || provider.snapshot().read().unwrap().file_count() < 1) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let initial_files = provider.snapshot().file_count();
+        let initial_files = provider.snapshot().read().unwrap().file_count();
         let beta = watch_dir.join("beta_live.txt");
         let gamma = watch_dir.join("gamma_live.txt");
         fs::write(&beta, "world").map_err(|e| e.to_string())?;
         std::thread::sleep(Duration::from_millis(1000));
-        let after_create = provider.snapshot().file_count();
+        let after_create = provider.snapshot().read().unwrap().file_count();
         let _ = fs::rename(&beta, &gamma);
         std::thread::sleep(Duration::from_millis(1000));
         let _ = fs::remove_file(&gamma);
@@ -281,8 +287,8 @@ pub fn run_self_test() -> i32 {
         }
     })());
 
-    // 10. Real WebView2 Runtime + COM init + https://lite2alls.local/index.html + live getState RPC
-    check("WebView2 COM & Live RPC", (|| -> Result<String, String> {
+    // 10. Real WebView2 Runtime + COM init + https://lite2alls.local/index.html (settingsOnly) + zero-release
+    check("WebView2 COM & SettingsHost Zero-Release", (|| -> Result<String, String> {
         let rt_ver = check_webview2_runtime().ok_or("WebView2 Runtime or Loader missing")?;
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -334,11 +340,11 @@ pub fn run_self_test() -> i32 {
             hwnd,
             &test_paths.webview2_dir,
             "https://lite2alls.local/index.html",
-            true,
+            CoreWebView2Color { a: 255, r: 236, g: 241, b: 248 },
             move |env, args| unsafe {
                 if let Some(req) = crate::host::webview::read_resource_request(args) {
                     let resp = res_c.load(&req.uri, &req.method, req.range.as_deref());
-                    set_resource_response(env, args, resp.status, resp.reason, &resp.headers, &resp.body);
+                    set_resource_response_from_resp(env, args, &resp);
                 }
             },
             move |msg| {
@@ -351,7 +357,13 @@ pub fn run_self_test() -> i32 {
                             let resp = serde_json::json!({
                                 "id": id,
                                 "ok": true,
-                                "data": { "state": state, "version": crate::core::version::AppVersion::CURRENT, "preview": true },
+                                "data": {
+                                    "state": state,
+                                    "view": "settings",
+                                    "settingsOnly": true,
+                                    "version": crate::core::version::AppVersion::CURRENT,
+                                    "preview": true
+                                },
                                 "error": null
                             });
                             wv.post_json(&resp.to_string());
@@ -388,9 +400,9 @@ pub fn run_self_test() -> i32 {
                 if let Some(e) = err_msg.borrow().clone() {
                     Err(e)
                 } else if *nav_ok.borrow() && *rpc_ok.borrow() {
-                    Ok(format!("runtime={rt_ver}, index.html loaded, getState RPC roundtrip ok"))
+                    Ok(format!("runtime={rt_ver}, settingsOnly index.html loaded, getState RPC ok"))
                 } else if *nav_ok.borrow() {
-                    Ok(format!("runtime={rt_ver}, index.html loaded (getState pending)"))
+                    Ok(format!("runtime={rt_ver}, settingsOnly index.html loaded (getState pending)"))
                 } else {
                     Err(format!("timeout waiting for WebView2 nav/RPC (runtime={rt_ver})"))
                 }
@@ -400,11 +412,351 @@ pub fn run_self_test() -> i32 {
         if let Some(mut wv) = wv_holder.borrow_mut().take() {
             wv.close();
         }
+        let envs = active_webview_env_count();
+        let leases = active_webview_lease_count();
         unsafe {
             let _ = DestroyWindow(hwnd);
             CoUninitialize();
         }
-        result
+        if envs != 0 || leases != 0 {
+            return Err(format!("WebView2 EnvManager leaked after close: envs={envs}, leases={leases}"));
+        }
+        result.map(|s| format!("{s}, zero_release=(0,0)"))
+    })());
+
+    // 11. Host window chrome, styles, geometry, and zero-WebView2 native contracts
+    check("Host Window Styles & Zero-WebView2 Contracts", (|| -> Result<String, String> {
+        struct DummyCb;
+        impl LauncherCallbacks for DummyCb {
+            fn get_state(&self) -> crate::core::models::AppState { default_state() }
+            fn commit_state(&self, _: crate::core::models::AppState) {}
+            fn search_index_status(&self) -> serde_json::Value {
+                serde_json::json!({"Scanning":false,"HasSnapshot":true,"FileCount":1,"FolderCount":1,"Error":null,"Truncated":false})
+            }
+            fn update_status(&self) -> serde_json::Value { serde_json::json!({}) }
+            fn check_update(&self) -> serde_json::Value { serde_json::json!({}) }
+            fn apply_update(&self) -> Result<(), String> { Ok(()) }
+            fn open_quick_search(&self) {}
+            fn rebuild_search_index(&self) {}
+            fn open_quick_peek_recent(&self) {}
+            fn set_hotkey_recording(&self, _: bool) {}
+            fn relaunch_as_admin(&self) {}
+            fn report(&self, _: &str) {}
+            fn quit(&self) {}
+            fn is_preview_mode(&self) -> bool { true }
+        }
+        impl SettingsCallbacks for DummyCb {
+            fn get_state(&self) -> crate::core::models::AppState { default_state() }
+            fn commit_state(&self, _: crate::core::models::AppState) {}
+            fn search_index_status(&self) -> serde_json::Value {
+                serde_json::json!({"Scanning":false,"HasSnapshot":true,"FileCount":1,"FolderCount":1,"Error":null,"Truncated":false})
+            }
+            fn update_status(&self) -> serde_json::Value { serde_json::json!({}) }
+            fn check_update(&self) -> serde_json::Value { serde_json::json!({}) }
+            fn apply_update(&self) -> Result<(), String> { Ok(()) }
+            fn open_launcher(&self) {}
+            fn open_quick_search(&self) {}
+            fn rebuild_search_index(&self) {}
+            fn open_quick_peek_recent(&self) {}
+            fn set_hotkey_recording(&self, _: bool) {}
+            fn relaunch_as_admin(&self) {}
+            fn report(&self, _: &str) {}
+            fn quit(&self) {}
+            fn is_preview_mode(&self) -> bool { true }
+        }
+        impl SearchCallbacks for DummyCb {
+            fn get_state(&self) -> crate::core::models::AppState { default_state() }
+            fn search_index_status(&self) -> serde_json::Value {
+                serde_json::json!({"Scanning":false,"HasSnapshot":true,"FileCount":1,"FolderCount":1,"Error":null,"Truncated":false})
+            }
+            fn search_snapshot(&self) -> crate::native::scanner::SharedFileIndex { Arc::new(std::sync::RwLock::new(CompactFileIndex::new())) }
+            fn rebuild_search_index(&self) {}
+            fn record_opened(&self, _: &str) {}
+            fn open_preview(&self, _: &str) {}
+            fn open_settings(&self, _: &str) {}
+            fn report(&self, _: &str) {}
+            fn is_preview_mode(&self) -> bool { true }
+        }
+        impl PeekCallbacks for DummyCb {
+            fn get_state(&self) -> crate::core::models::AppState { default_state() }
+            fn commit_state(&self, _: crate::core::models::AppState) {}
+            fn open_main_settings(&self, _: &str) {}
+            fn set_peek_showing(&self, _: bool) {}
+            fn set_peek_suppressed(&self, _: bool) {}
+            fn set_peek_arrows(&self, _: bool, _: bool) {}
+            fn set_hotkey_recording(&self, _: bool) {}
+            fn report(&self, _: &str) {}
+            fn quit(&self) {}
+            fn is_preview_mode(&self) -> bool { true }
+        }
+        unsafe extern "system" fn dummy_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        let cb = Arc::new(DummyCb);
+        let lr = Arc::new(Lite2allsResources::new(&test_paths, Arc::new(BackdropCapture::new())));
+        let set_r = Arc::new(Lite2allsResources::new(&test_paths, Arc::new(BackdropCapture::new())));
+        let sr = Arc::new(Lite2allsResources::new(&test_paths, Arc::new(BackdropCapture::new())));
+        let pr = Arc::new(Lite2allsResources::new(&test_paths, Arc::new(BackdropCapture::new())));
+        let mut lh = LauncherHost::create(test_paths.clone(), lr, cb.clone(), dummy_proc);
+        let set_h = SettingsHost::create(test_paths.clone(), set_r, cb.clone(), dummy_proc);
+        let mut sh = SearchHost::create(test_paths.clone(), sr, cb.clone(), dummy_proc);
+        let ph = PeekHost::create(test_paths.clone(), pr, cb.clone(), dummy_proc, dummy_proc);
+
+        let check_client_eq_win = |hwnd: HWND, label: &str| -> Result<(), String> {
+            let st = window_style(hwnd);
+            if (st & WS_THICKFRAME.0) != 0 {
+                return Err(format!("{label} unexpectedly has WS_THICKFRAME"));
+            }
+            let wrc = get_window_rect(hwnd).ok_or_else(|| format!("{label} GetWindowRect failed"))?;
+            let mut crc = RECT::default();
+            unsafe { let _ = GetClientRect(hwnd, &mut crc); }
+            let ww = wrc.right - wrc.left;
+            let wh = wrc.bottom - wrc.top;
+            let cw = crc.right - crc.left;
+            let ch = crc.bottom - crc.top;
+            if ww != cw || wh != ch {
+                return Err(format!("{label} client ({cw}x{ch}) != window ({ww}x{wh})"));
+            }
+            Ok(())
+        };
+
+        let out = (|| -> Result<String, String> {
+            check_client_eq_win(lh.hwnd, "Launcher")?;
+            check_client_eq_win(set_h.hwnd, "Settings")?;
+            check_client_eq_win(sh.hwnd, "Search")?;
+            check_client_eq_win(ph.hwnd, "Peek")?;
+            if (window_ex_style(lh.hwnd) & WS_EX_TOPMOST.0) == 0 {
+                return Err("Launcher missing WS_EX_TOPMOST".into());
+            }
+            if (window_ex_style(sh.hwnd) & WS_EX_NOACTIVATE.0) != 0 {
+                return Err("Search should not have permanent WS_EX_NOACTIVATE".into());
+            }
+            let off_style = window_style(ph.office_hwnd);
+            if (off_style & WS_POPUP.0) == 0 || (off_style & WS_CHILD.0) != 0 {
+                return Err(format!("Peek office_hwnd expected WS_POPUP non-child, got 0x{off_style:X}"));
+            }
+            let sp = set_h.client_state();
+            if sp.get("settingsOnly").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(format!("SettingsHost client_state missing settingsOnly=true: {sp}"));
+            }
+            for key in ["state", "view", "anchor", "backdrop", "elevated", "captureExcluded", "settingsOnly"] {
+                if sp.get(key).is_none() {
+                    return Err(format!("SettingsHost client_state missing key '{key}'"));
+                }
+            }
+            sh.input.set_text("test");
+            sh.run_query();
+            let envs = active_webview_env_count();
+            if envs != 0 {
+                return Err(format!("Native Launcher/Search unexpectedly created WebView2 env: {envs}"));
+            }
+            Ok("chrome=borderless, Client==Window, Launcher=TOPMOST, Search=native+activatable, Office=POPUP, SettingsOnly=true, envs=0".into())
+        })();
+
+        lh.revoke_drop();
+        unsafe {
+            let _ = DestroyWindow(ph.office_hwnd);
+            let _ = DestroyWindow(ph.hwnd);
+            let _ = DestroyWindow(sh.hwnd);
+            let _ = DestroyWindow(set_h.hwnd);
+            let _ = DestroyWindow(lh.hwnd);
+        }
+        out
+    })());
+
+    // 12. Dual on-demand WebView2 (Settings + Peek) waiter queue sharing & ref-count zero-release
+    check("Dual On-Demand WebView2 & Peek E2E", (|| -> Result<String, String> {
+        let _rt_ver = check_webview2_runtime().ok_or("WebView2 Runtime or Loader missing")?;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let cls_w = to_wide_null("Lite2allsRust.SelfTestE2E");
+        let hinst = get_module_handle();
+        unsafe extern "system" fn wv_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+        unsafe {
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wv_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls_w.as_ptr()),
+                ..Default::default()
+            });
+        }
+        let mk_win = || unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(cls_w.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                -2000,
+                -2000,
+                680,
+                420,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        let hwnd_set = mk_win();
+        let hwnd_peek = mk_win();
+
+        let pump = |ms: u64| {
+            let end = Instant::now() + Duration::from_millis(ms);
+            let mut msg = MSG::default();
+            while Instant::now() < end {
+                unsafe {
+                    while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        // Launch Settings (index.html) AND Peek (peek.html) concurrently to test Creating waiter queue sharing
+        let set_r = Arc::new(Lite2allsResources::new(&test_paths, Arc::new(BackdropCapture::new())));
+        let swv: std::rc::Rc<RefCell<Option<WebViewHost>>> = std::rc::Rc::new(RefCell::new(None));
+        let snav = std::rc::Rc::new(RefCell::new(false));
+        let swv1 = swv.clone();
+        let swv2 = swv.clone();
+        let snav_c = snav.clone();
+        let set_rc = set_r.clone();
+        let _ = WebViewHost::create(
+            hwnd_set,
+            &test_paths.webview2_dir,
+            "https://lite2alls.local/index.html",
+            CoreWebView2Color { a: 255, r: 237, g: 242, b: 249 },
+            move |env, args| unsafe {
+                if let Some(req) = crate::host::webview::read_resource_request(args) {
+                    let resp = set_rc.load(&req.uri, &req.method, req.range.as_deref());
+                    set_resource_response_from_resp(env, args, &resp);
+                }
+            },
+            move |msg| {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.json) {
+                    if v.get("method").and_then(|x| x.as_str()) == Some("getState") {
+                        let id = v.get("id").cloned().unwrap_or(serde_json::json!(1));
+                        if let Some(ref wv) = *swv1.borrow() {
+                            let st = default_state();
+                            wv.post_json(&serde_json::json!({
+                                "id": id,
+                                "ok": true,
+                                "data": {"state": st, "view": "settings", "settingsOnly": true, "preview": true},
+                                "error": null
+                            }).to_string());
+                        }
+                    }
+                }
+            },
+            move |ok| { *snav_c.borrow_mut() = ok; },
+            move |res| { if let Ok(wv) = res { *swv2.borrow_mut() = Some(wv); } },
+        );
+
+        let pr = Arc::new(Lite2allsResources::new(&test_paths, Arc::new(BackdropCapture::new())));
+        let sample_txt = test_dir.join("peek_sample.txt");
+        let parent_str = test_dir.to_string_lossy().to_string();
+        fs::write(&sample_txt, "Hello Lite2allsRust Peek").map_err(|e| e.to_string())?;
+        let tok = pr.files.issue(&sample_txt).map_err(|e| e.to_string())?;
+        let pwv: std::rc::Rc<RefCell<Option<WebViewHost>>> = std::rc::Rc::new(RefCell::new(None));
+        let pnav = std::rc::Rc::new(RefCell::new(false));
+        let pwv1 = pwv.clone();
+        let pwv2 = pwv.clone();
+        let pnav_c = pnav.clone();
+        let pr_c = pr.clone();
+        let _ = WebViewHost::create(
+            hwnd_peek,
+            &test_paths.webview2_dir,
+            "https://lite2alls.local/peek.html",
+            CoreWebView2Color { a: 255, r: 236, g: 241, b: 248 },
+            move |env, args| unsafe {
+                if let Some(req) = crate::host::webview::read_resource_request(args) {
+                    let resp = pr_c.load(&req.uri, &req.method, req.range.as_deref());
+                    set_resource_response_from_resp(env, args, &resp);
+                }
+            },
+            move |msg| {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg.json) {
+                    let id = v.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let method = v.get("method").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(ref wv) = *pwv1.borrow() {
+                        if method == "getState" {
+                            let st = default_state();
+                            let resp = serde_json::json!({
+                                "id": id,
+                                "ok": true,
+                                "result": {
+                                    "settings": {
+                                        "Enabled": true, "TriggerHotkey": "Space", "WordPreviewMode": "fast",
+                                        "CloseOnBlur": false, "PinByDefault": false, "EnableArrowNavigation": true,
+                                        "AutoSizeByContent": true, "HtmlDefaultRendered": true, "MaxTextPreviewBytes": 524288,
+                                        "Glass": st.glass
+                                    },
+                                    "current": {
+                                        "metadata": {"Kind":"TextCode","Language":"plaintext","Extension":".txt","Name":"peek_sample.txt","FullPath":sample_txt.to_string_lossy(),"MimeType":"text/plain","Size":24,"ModifiedUtc":null},
+                                        "token": tok, "url": format!("/__file?token={tok}"), "icon": null, "wordMode": "fast",
+                                        "parentPath": parent_str,
+                                        "text": {"Text":"Hello Lite2allsRust Peek","EncodingName":"UTF-8","TotalBytes":24,"NextOffset":24,"ReadBytes":24,"LineCount":1,"HasMore":false,"IsCsv":false,"IsBinary":false},
+                                        "folder": null, "docx": null, "cad": null, "nav": null, "useOffice": false
+                                    },
+                                    "backdrop": null,
+                                    "startup": {"registered":false,"disabled":false,"enabled":false,"command":""},
+                                    "preview": true, "settingsOpen": false, "captureExcluded": false, "hookActive": true, "pinned": false, "scale": 1.0
+                                }
+                            });
+                            wv.post_json(&resp.to_string());
+                        } else {
+                            wv.post_json(&serde_json::json!({"id":id,"ok":true,"result":true}).to_string());
+                        }
+                    }
+                }
+            },
+            move |ok| { *pnav_c.borrow_mut() = ok; },
+            move |res| { if let Ok(wv) = res { *pwv2.borrow_mut() = Some(wv); } },
+        );
+
+        let dl = Instant::now() + Duration::from_secs(12);
+        while (!*snav.borrow() || !*pnav.borrow()) && Instant::now() < dl { pump(20); }
+        let dual_counts = (active_webview_env_count(), active_webview_lease_count());
+
+        // Close Settings first -> should drop to (1, 1)
+        if let Some(mut wv) = swv.borrow_mut().take() { wv.close(); }
+        let mid_counts = (active_webview_env_count(), active_webview_lease_count());
+
+        // Verify Peek rendered sample file
+        let peek_ready = std::rc::Rc::new(RefCell::new(String::new()));
+        let pr_r = peek_ready.clone();
+        pump(300);
+        if let Some(ref wv) = *pwv.borrow() {
+            wv.execute_script("String(!!window.__rightPeekReady) + '|' + (document.querySelector('#identity strong')?.textContent || '')", move |v| {
+                *pr_r.borrow_mut() = v.unwrap_or_default();
+            });
+        }
+        let dl5 = Instant::now() + Duration::from_secs(5);
+        while peek_ready.borrow().is_empty() && Instant::now() < dl5 { pump(20); }
+
+        // Close Peek -> should drop to (0, 0)
+        if let Some(mut wv) = pwv.borrow_mut().take() { wv.close(); }
+        let final_counts = (active_webview_env_count(), active_webview_lease_count());
+        unsafe {
+            let _ = DestroyWindow(hwnd_peek);
+            let _ = DestroyWindow(hwnd_set);
+            CoUninitialize();
+        }
+        if !*snav.borrow() || !*pnav.borrow() {
+            return Err(format!("dual nav timeout: settings={}, peek={}", *snav.borrow(), *pnav.borrow()));
+        }
+        if dual_counts != (1, 2) || mid_counts != (1, 1) || final_counts != (0, 0) {
+            return Err(format!("unexpected EnvManager counts: dual={dual_counts:?}, mid={mid_counts:?}, final={final_counts:?}"));
+        }
+        let pr_val = peek_ready.borrow().clone();
+        if !pr_val.contains("true") || !pr_val.contains("peek_sample.txt") {
+            return Err(format!("peek.html did not render sample file: {pr_val}"));
+        }
+        Ok(format!("dual={dual_counts:?}->mid={mid_counts:?}->final={final_counts:?}, peek={pr_val}"))
     })());
 
     let _ = fs::remove_dir_all(&test_dir);

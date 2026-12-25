@@ -242,6 +242,11 @@ impl SingleInstanceIpc {
                 continue;
             };
             unsafe {
+                // 停止请求可能早于管道创建，此时唤醒连接尚无可用实例。
+                if stopped.load(Ordering::Acquire) {
+                    let _ = CloseHandle(pipe);
+                    break;
+                }
                 let connected = ConnectNamedPipe(pipe, None).is_ok()
                     || GetLastError() == ERROR_PIPE_CONNECTED;
                 if connected && !stopped.load(Ordering::Acquire) {

@@ -413,6 +413,10 @@ pub struct GlassSettings {
     pub low_memory_mode: bool,
     #[serde(deserialize_with = "nullable")]
     pub live_drag_refraction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_y: Option<i32>,
 }
 impl Default for GlassSettings {
     fn default() -> Self {
@@ -430,6 +434,8 @@ impl Default for GlassSettings {
             tint_opacity: 0.42,
             low_memory_mode: Default::default(),
             live_drag_refraction: true,
+            window_x: None,
+            window_y: None,
         }
     }
 }
@@ -624,6 +630,12 @@ impl SearchSettings {
     }
 }
 impl GlassSettings {
+    pub fn saved_window_position(&self) -> Option<(i32, i32)> {
+        match (self.window_x, self.window_y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        }
+    }
     pub fn normalize(&mut self) {
         if self.material_mode != "frosted" {
             self.material_mode = "liquid".into()
@@ -637,6 +649,10 @@ impl GlassSettings {
         range(&mut self.window_height, 360, 16384, 620);
         range(&mut self.peek_width, 480, 16384, 960);
         range(&mut self.peek_height, 360, 16384, 680);
+        if self.window_x.is_none() || self.window_y.is_none() {
+            self.window_x = None;
+            self.window_y = None;
+        }
         for (v, d) in [
             (&mut self.refraction_strength, 0.55),
             (&mut self.dispersion_strength, 0.28),

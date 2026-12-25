@@ -4,5 +4,6 @@ pub mod peek_host;
 pub mod resources;
 pub mod search_host;
 pub mod self_test;
+pub mod settings_host;
 pub mod tray;
 pub mod webview;

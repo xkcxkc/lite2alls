@@ -10,8 +10,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
-    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CLEARTYPE_QUALITY, DIB_RGB_COLORS, DT_CALCRECT,
+    SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, DT_CALCRECT,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL,
     HBITMAP, HDC, HGDIOBJ, TRANSPARENT,
 };
@@ -680,20 +680,26 @@ pub fn render_hud_bgra(
         let t_grad = ((py - top) / (bottom - top).max(1.0)).clamp(0.0, 1.0);
         for x in 0..width {
             let px = x as f32 + 0.5;
+            let off = y as usize * stride + x as usize * 4;
             let sd_shadow = capsule_sdf(px, py - 4.0, left, top, right, bottom);
-            if sd_shadow > 0.0 && sd_shadow < 12.0 {
-                let sa = ((12.0 - sd_shadow) / 12.0).powi(2) * 0.34;
-                let off = y as usize * stride + x as usize * 4;
-                blend_premul(&mut buf[off..off + 4], Rgba { r: 6, g: 10, b: 19, a: (sa * 255.0) as u8 }, 1.0);
+            if sd_shadow < 12.5 {
+                // Accumulate all 12 C# shadow layers through the interior so there is no hollow gap under the capsule.
+                for i in (1..=12).rev() {
+                    let radius = i as f32 + 0.5;
+                    if sd_shadow < radius {
+                        let scov = (radius - sd_shadow).clamp(0.0, 1.0);
+                        let sa = (2 + (13 - i) * 2) as u8;
+                        blend_premul(&mut buf[off..off + 4], Rgba { r: 6, g: 10, b: 19, a: sa }, scov);
+                    }
+                }
             }
             let sd = capsule_sdf(px, py, left, top, right, bottom);
-            if sd < 0.8 {
-                let cov = (0.8 - sd).clamp(0.0, 1.0);
+            if sd < 0.5 {
+                let cov = (0.5 - sd).clamp(0.0, 1.0);
                 let gr = (49.0 + (18.0 - 49.0) * t_grad) as u8;
                 let gg = (53.0 + (21.0 - 53.0) * t_grad) as u8;
                 let gb = (65.0 + (29.0 - 65.0) * t_grad) as u8;
                 let ga = (229.0 + (240.0 - 229.0) * t_grad) as u8;
-                let off = y as usize * stride + x as usize * 4;
                 blend_premul(&mut buf[off..off + 4], Rgba { r: gr, g: gg, b: gb, a: ga }, cov);
 
                 // Accent halo near badge
@@ -705,13 +711,13 @@ pub fn render_hud_bgra(
                     let ha = (1.0 - hd / halo_r).powi(2) * (57.0 / 255.0) * cov;
                     blend_premul(&mut buf[off..off + 4], accent.with_alpha((ha * 255.0) as u8), 1.0);
                 }
-                // Rim stroke
-                if sd > -1.2 {
-                    let rc = (1.2 - sd.abs()).clamp(0.0, 1.0) * cov;
+                // Inner rim stroke (kept strictly inside capsule boundary to prevent white outer fringe)
+                if sd >= -1.5 && sd <= 0.5 {
+                    let rc = (1.0 - (sd + 0.5).abs()).clamp(0.0, 1.0) * cov;
                     blend_premul(&mut buf[off..off + 4], Rgba { r: 255, g: 255, b: 255, a: 48 }, rc);
                 }
-                // Top specular line
-                if (py - top).abs() < 1.2 {
+                // Top specular line strictly clipped to capsule interior
+                if sd <= 0.0 && py >= top && py < top + 1.0 {
                     let u = ((px - left) / (right - left).max(1.0)).clamp(0.0, 1.0);
                     let spec = if u < 0.28 {
                         u / 0.28 * 156.0
@@ -726,12 +732,34 @@ pub fn render_hud_bgra(
         }
     }
 
-    // Badge
+    // Badge (vertical gradient alpha 100 -> 25 and rim 139 matching C# GestureHudWindow.cs)
     let bcx = left + inset + badge * 0.5;
     let bcy = top + inset + badge * 0.5;
     let br = badge * 0.5;
-    draw_aa_circle(&mut buf, width, total_h, bcx, bcy, br, accent.with_alpha(64));
-    draw_aa_circle_ring(&mut buf, width, total_h, bcx, bcy, br, 1.2, accent.with_alpha(150));
+    {
+        let pad = br.ceil() as i32 + 2;
+        let x0 = (bcx.floor() as i32 - pad).max(0);
+        let x1 = (bcx.ceil() as i32 + pad).min(width - 1);
+        let y0 = (bcy.floor() as i32 - pad).max(0);
+        let y1 = (bcy.ceil() as i32 + pad).min(total_h - 1);
+        let b_top = bcy - br;
+        let b_span = (br * 2.0).max(1.0);
+        for y in y0..=y1 {
+            let py = y as f32 + 0.5;
+            let gt = ((py - b_top) / b_span).clamp(0.0, 1.0);
+            let ga = (100.0 + (25.0 - 100.0) * gt).round() as u8;
+            for x in x0..=x1 {
+                let px = x as f32 + 0.5;
+                let d = ((px - bcx).powi(2) + (py - bcy).powi(2)).sqrt();
+                let cov = (br + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.001 {
+                    let off = y as usize * stride + x as usize * 4;
+                    blend_premul(&mut buf[off..off + 4], accent.with_alpha(ga), cov);
+                }
+            }
+        }
+    }
+    draw_aa_circle_ring(&mut buf, width, total_h, bcx, bcy, br, 1.0, accent.with_alpha(139));
     let pen_w = (badge * 0.077).max(1.5);
     if matched {
         draw_aa_circle(&mut buf, width, total_h, bcx - 0.185 * badge, bcy + 0.185 * badge, 0.075 * badge, accent);
@@ -792,7 +820,7 @@ fn measure_text(text: &str, px_size: f32, bold: bool) -> (i32, i32) {
             1,
             0,
             0,
-            CLEARTYPE_QUALITY.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
             0,
             PCWSTR(w_font.as_ptr()),
         );
@@ -865,7 +893,7 @@ fn draw_gdi_text_alpha(
             1,
             0,
             0,
-            CLEARTYPE_QUALITY.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
             0,
             PCWSTR(w_font.as_ptr()),
         );

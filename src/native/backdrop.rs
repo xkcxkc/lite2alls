@@ -221,6 +221,9 @@ impl BackdropCapture {
             s.screen_bounds = ScreenRect::default();
             s.release_dib();
         }
+        if let Ok(mut l) = self.latest.lock() {
+            *l = None;
+        }
     }
 
     pub fn set_synthetic_screen(&self, bgra: Vec<u8>, bounds: ScreenRect) -> Result<(), String> {

@@ -1,4 +1,5 @@
 pub mod backdrop;
+pub mod d2d;
 pub mod dragdrop;
 pub mod explorer;
 pub mod file_dialog;
@@ -12,5 +13,7 @@ pub mod overlay;
 pub mod range_stream;
 pub mod scanner;
 pub mod startup;
+pub mod ui_dialog;
+pub mod ui_input;
 pub mod updater;
 pub mod win32;

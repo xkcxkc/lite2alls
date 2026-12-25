@@ -213,13 +213,15 @@ select .badge i { display:none }
 .settings section { margin-bottom:24px; scroll-margin:5px }
 .settings h2 { margin:1px 0 11px 4px }
 .panel { background:var(--layer); border-radius:19px; box-shadow:var(--depth); padding:0 17px }
-.materials { display:grid; grid-template-columns:1fr 1fr; gap:12px; padding:15px 0 }
+.materials { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; padding:15px 0 }
 .materials button {
-  display:grid; grid-template-columns:auto 1fr auto; grid-template-rows:1fr 1fr; gap:0 12px;
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto; grid-template-rows:auto auto; gap:2px 12px; align-content:center;
+  justify-content:stretch; overflow:hidden; min-width:0;
   padding:13px; text-align:left; border-radius:15px; background:rgb(var(--contrast) / .044); box-shadow:inset 0 0 0 1px var(--hair);
 }
 .materials button[aria-pressed=true] { background:var(--pill); box-shadow:inset 0 0 0 1.5px var(--accent),var(--depth) }
-.materials strong { font-size:14px; font-weight:620 }
+.materials strong { font-size:14px; font-weight:620; min-width:0; white-space:normal; overflow-wrap:anywhere }
+.materials small { min-width:0; white-space:normal; overflow-wrap:anywhere }
 .materials i {
   grid-row:span 2; display:block; width:51px; height:46px; border-radius:12px; position:relative; overflow:hidden;
   background:radial-gradient(ellipse at 90% 80%,#e1d5fc 8%,transparent 48%),radial-gradient(circle at 0 110%,#5649a7,transparent 69%),linear-gradient(130deg,#77b0ea,#92dae5 55%,#af91dc);

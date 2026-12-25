@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetAncestor, PeekMessageW, PostMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, GA_ROOTOWNER, HHOOK, KBDLLHOOKSTRUCT,
-    MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, DispatchMessageW, GetAncestor, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    GA_ROOTOWNER, HHOOK, KBDLLHOOKSTRUCT, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
@@ -309,7 +310,14 @@ impl KeyboardHookService {
                 reinstall(&mut hook, &st);
                 last_check = Instant::now();
             }
-            std::thread::sleep(Duration::from_millis(25));
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    Some(&[]),
+                    1000,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
         }
 
         unsafe {

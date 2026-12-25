@@ -7,7 +7,7 @@ const buttons=Array.from(document.querySelectorAll('[data-filter]'));
 const channel=window.chrome?.webview, pending=new Map();
 let id=0, generation=0, version, selected=-1, filter='all', rows=[], visible=false, preview=false;
 let debounce, notification, statusRefresh, scanning=false, composing=false;
-let compact=false, explorerMode=false, lastScheduledText='', switchTimer, highlightTimer, lastHighlightedKey='';
+let compact=false, explorerMode=false, dialogMode=false, lastScheduledText='', switchTimer, highlightTimer, lastHighlightedKey='';
 let itemNodes=[], dragState=null, suppressClickUntil=0;
 function clearDrag(){
   if(dragState?.row) dragState.row.classList.remove('dragging');
@@ -16,8 +16,8 @@ function clearDrag(){
 const dockOpen=$('#dock-open'), folders=$('#folders'), switched=$('#switched');
 let lastText, lastFilter, lostSelection=false, hasSnapshot=false;
 const glass=new GlassEngine($('#glass'),()=>{});
-$('#lens').innerHTML=icon('search',27);
-$('#settings').innerHTML=icon('settings',19);
+$('#lens').innerHTML=icon('search',20);
+$('#settings').innerHTML=icon('settings',16);
 const eye='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M2 12Q12-4 22 12Q12 28 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
 function call(method,params={}){
   return new Promise((resolve,reject)=>{
@@ -126,14 +126,23 @@ function render(result){
   list.scrollTop=0;
   input.setAttribute('aria-expanded',String(!!rows.length));
   input.removeAttribute('aria-activedescendant');
+  const emptyGlobal=!explorerMode && !dialogMode && !compact && !input.value.trim();
+  document.documentElement.toggleAttribute('data-empty',emptyGlobal);
+  if(emptyGlobal){
+    input.setAttribute('aria-expanded','false');
+    $('#count').textContent='';
+    return;
+  }
   const localCount=explorerMode?rows.filter(r=>r.InCurrentFolder).length:0;
   const otherCount=rows.length-localCount;
   if(explorerMode && input.value.trim()){
     $('#count').textContent=localCount
       ?(otherCount?'本夹 '+localCount+' · 其他 '+otherCount:'本夹 '+localCount+' 项')
       :'其他 '+rows.length+' 项';
+  }else if(input.value.trim()){
+    $('#count').textContent=rows.length+' 项';
   }else{
-    $('#count').textContent=input.value.trim()?'显示 '+rows.length+' 项':'最近打开与常用应用';
+    $('#count').textContent=rows.length?'最近使用 · '+rows.length:'';
   }
   let dividerAdded=false;
   rows.forEach((hit,i)=>{
@@ -176,7 +185,7 @@ function render(result){
     if(prior) lostSelection=index<0;
     if(!lostSelection) select(index);
   }
-  else list.append(element('div','empty',scanning?'正在建立索引…':input.value.trim()?'未找到匹配项，试试更短的关键词':'输入名称、拼音首字母或路径片段'));
+  else list.append(element('div','empty',scanning?'正在建立索引…':input.value.trim()?'无匹配结果':'输入文件名或拼音首字母'));
 }
 const frame=()=>new Promise(resolve=>requestAnimationFrame(resolve));
 async function search(seq){
@@ -185,12 +194,17 @@ async function search(seq){
     const result=await call('query',{text:input.value,filter});
     if(!visible||seq!==generation) return;
     render(result);
-    if(explorerMode){
+    if(explorerMode||dialogMode){
       const hasDivider=!!list.querySelector('.divider');
-      const rowH=rows.reduce((sum,r)=>sum+(r.InCurrentFolder?36:48),0);
-      await call('setHeight',{height:Math.min(340,Math.max(116,82+rowH+(hasDivider?22:0)))});
+      const rowH=rows.reduce((sum,r)=>sum+(r.InCurrentFolder?36:46),0);
+      const targetH=rows.length
+        ?Math.min(340,Math.max(112,80+rowH+(hasDivider?22:0)))
+        :112;
+      await call('setHeight',{height:targetH});
+    }else if(!input.value.trim()){
+      await call('setHeight',{height:58});
     }else{
-      await call('setHeight',{height:Math.min(520,158+Math.max(1,rows.length)*58)});
+      await call('setHeight',{height:Math.min(480,128+Math.max(1,rows.length)*48)});
     }
     if(preview){
       await Promise.all([document.fonts.ready,...Array.from(document.images,i=>i.decode().catch(()=>{}))]);
@@ -255,18 +269,22 @@ function shown(state,focus){
   visible=true;
   preview=state.preview;
   compact=state.compact;
+  dialogMode=!!state.dialog;
   explorerMode=!!state.explorer && !compact;
   document.documentElement.toggleAttribute('data-compact',compact);
   document.documentElement.toggleAttribute('data-explorer',explorerMode);
+  document.documentElement.toggleAttribute('data-dialog',dialogMode);
   if(preview && explorerMode) window.__explorerReady=false;
   folders.hidden=dockOpen.hidden=!compact;
   showSwitch(compact?state.switchedFolder:null);
-  glass.apply(explorerMode?Object.assign({},state.glass,{CornerRadius:Math.min(10,state.glass.CornerRadius)}):state.glass);
+  const corner=(explorerMode||dialogMode)?Math.min(10,state.glass.CornerRadius):Math.min(14,state.glass.CornerRadius);
+  glass.apply(Object.assign({},state.glass,{CornerRadius:corner}));
   glass.load(state.backdrop);
   updateStatus(state.status);
   buttons[2].hidden=!state.folders;
   buttons[3].hidden=!state.apps;
   if(compact){
+    document.documentElement.removeAttribute('data-empty');
     generation++;
     cancelQueries();
     clearTimeout(debounce); clearTimeout(statusRefresh);
@@ -280,17 +298,20 @@ function shown(state,focus){
     }
     return;
   }
-  if((focus && state.initialText!=null)||buttons.some(b=>b.hidden&&b.dataset.filter===filter)){
+  const isGlobal=!explorerMode && !dialogMode;
+  if((focus && (state.initialText!=null || isGlobal))||buttons.some(b=>b.hidden&&b.dataset.filter===filter)){
     filter='all';
     for(const b of buttons) b.setAttribute('aria-pressed',String(b.dataset.filter===filter));
   }
   if(focus){
     if(state.initialText!=null) input.value=state.initialText;
+    else if(isGlobal && !preview) input.value='';
     else if(preview) input.value='暮色';
     input.focus();
-    if(state.initialText!=null) input.setSelectionRange(input.value.length,input.value.length);
+    if(state.initialText!=null || isGlobal) input.setSelectionRange(input.value.length,input.value.length);
     else if(!preview) input.select();
   }
+  document.documentElement.toggleAttribute('data-empty',isGlobal && !input.value.trim());
   schedule(0);
 }
 channel?.addEventListener('message',({data:m})=>{
@@ -334,8 +355,14 @@ channel?.addEventListener('message',({data:m})=>{
   if(m.type==='dragEnded') clearDrag();
   if(m.type==='hidden'){
     clearDrag();
-    visible=compact=explorerMode=composing=false;
+    visible=compact=explorerMode=dialogMode=composing=false;
     document.documentElement.removeAttribute('data-explorer');
+    document.documentElement.removeAttribute('data-dialog');
+    document.documentElement.removeAttribute('data-empty');
+    input.value='';
+    lastText='';
+    filter='all';
+    for(const b of buttons) b.setAttribute('aria-pressed',String(b.dataset.filter===filter));
     lastScheduledText='';
     lastHighlightedKey='';
     clearTimeout(switchTimer); clearTimeout(highlightTimer);

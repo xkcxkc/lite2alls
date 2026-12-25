@@ -89,7 +89,7 @@ export function settingsView(ctx) {
   content.innerHTML=`<div class="settings scroll">
     ${section(0,`
       <div class="materials">
-        <button data-mode="liquid"><i></i><strong>Liquid Glass</strong><small>液态玻璃（启动台与快览同步）</small>${icon('check')}</button>
+        <button data-mode="liquid"><i></i><strong>Liquid Glass</strong><small>液态玻璃（启动台、搜索与快览同步）</small>${icon('check')}</button>
         <button data-mode="frosted"><i></i><strong>Frosted</strong><small>经典毛玻璃</small>${icon('check')}</button>
       </div>
       ${row('外观色调','<div class="segment"><button data-tone-choice="auto">自动自适应</button><button data-tone-choice="dark">深邃玻璃</button><button data-tone-choice="light">亮透玻璃</button></div>')}
@@ -100,7 +100,6 @@ export function settingsView(ctx) {
       ${range('圆角半径','Glass','CornerRadius',8,36,1,' px')}
       ${range('网格列数','Launcher','Columns',4,7,1,' 列')}
       ${range('图标大小','Launcher','IconSize',40,64,1,' px')}
-      ${row('拖动与缩放时实时折射',toggle('Glass','LiveDragRefraction',glass.LiveDragRefraction,'拖动与缩放时实时折射'))}
     `)}
     ${section(1,`
       ${row('启用全局鼠标手势',toggle('Gesture','Enabled',g.Enabled,'启用全局鼠标手势'))}
