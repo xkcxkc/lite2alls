@@ -1,0 +1,71 @@
+[package]
+name = "lite2alls-rust"
+version = "2.0.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[[bin]]
+name = "Lite2allsRust"
+path = "src/main.rs"
+
+[dependencies]
+windows-core = "0.58.0"
+windows = { version = "0.58.0", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "implement",
+] }
+serde = { version = "1.0.217", features = ["derive"] }
+serde_json = "1.0.138"
+encoding_rs = "0.8.35"
+zip = { version = "2.2.2", default-features = false, features = ["deflate"] }
+quick-xml = "0.37.2"
+sha2 = "0.10.8"
+png = "0.17.16"
+base64 = "0.22.1"
+chrono = { version = "0.4.39", default-features = false, features = ["clock", "std", "serde"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
+
+# 限制测试目标的对象文件数量，避免 Windows 长命令行转为响应文件后丢失 GNU 启动对象。
+[profile.test.package.lite2alls-rust]
+codegen-units = 8
+incremental = false

@@ -1,0 +1,26 @@
+﻿序号,类别,对比项,C# Lite2alls v1.2.5,Lite2allsRust v2.0.0,状态
+1,架构,宿主与核心运行时,.NET Framework 4.8 + WinForms,纯 Rust 原生 Win32 + 动态 WebView2Loader.dll COM,已重构
+2,架构,托管 WebView2 依赖,Microsoft.Web.WebView2.Core.dll (603712 B) + WinForms.dll (38488 B),无（仅 WebView2Loader.dll 165968 B）,已移除
+3,体积,主程序体积,735744 B (0.70 MiB),"2124288 B (2.03 MiB, opt-level=s/LTO/strip/panic=abort)",已实测
+4,体积,发布目录 dist 总体积,1.69 MiB (35 文件，依赖系统 .NET 4.8),2.41 MiB (2522418 B，33 文件，免 .NET 4.8),已实测
+5,代码规模,后端源代码,63 个 C# 文件 / 17841 行,46 个 Rust 文件 / 19403 行 + 2 个测试文件 / 2062 行,已实测
+6,构建,PE 资源与清单内嵌,csc/WinForms 资源编译,build.rs 纯 Rust 生成 x86_64 COFF .rsrc（免 windres）,已通过
+7,前端,Web UI 与 WebGL2 液态玻璃,src/web/ 31 个静态文件（不含 validate.mjs）,31 个文件，设置页默认版本为 2.0.0，node --check 通过,已更新
+8,测试,自动化单元/集成测试,53 项 C# 测试,75 项 Cargo 测试（67 兼容 + 8 原生），0 警告,已通过
+9,测试,实机桌面自检 --test,—,10/10 通过（含 PE 资源、IPC、HUD、200k 基准、真实数据、WebView2 RPC）,历史记录
+10,配置,config.json Schema v3 兼容,默认 3 分类 / 9 规则 / 8 模板 / 32 排除目录,只读往返 0 缺失 / 0 偏差；原子写与备份恢复,历史记录
+11,迁移,Legacy/GeekDesk/RightInk 导入,支持预览与安全覆盖,完整移植（PascalCase JSON 序列化一致）,一致
+12,索引,L2SI v1 二进制索引兼容,42760613 B / 937786 条 (889028 文件 + 48758 目录),加载 359.0 ms、查询 31.0 ms、重存字节级一致,历史记录
+13,索引,200k Top-K 查询基准,—,8.80 ms（hits=1）,历史记录
+14,搜索,拼音/首字母/乱序 AND/上下文加权,SearchEngine + PinyinHelper,完整移植并通过全部 search_parity 测试,一致
+15,搜索,全局搜索与窗口停靠,Global / Explorer 内嵌 / #32770 文件对话框停靠,完整实现（含 15s 快速切换与 CF_HDROP 拖出）,一致
+16,启动器,主面板与 RPC 协议,"{ id, ok, data, error }（50+ RPC）",完整实现并保留原版信封格式,一致
+17,启动器,Shell 图标与 LNK 解析,提取 PNG 缓存 + SLDF_RUNAS_USER 检测,实机自检通过（hash=faa9dab4ce76aa04）,历史记录
+18,快速预览,窗口宿主与 RPC 协议,"{ id, ok, result }（28 RPC）",完整实现并保留原版信封格式 + 同目录翻页与资源管理器反向选中,一致
+19,快速预览,文本/DOCX/CAD/HTML/Range206,UTF-8/GB18030、DOCX、DWG/DXF、沙箱 CSP、200/206/416,完整实现并通过全部 preview 与 range_streamer 测试,一致
+20,快速预览,Office 嵌入式预览,COM CLSID 解析与覆盖子窗口,office.rs 实现多级 CLSID 回退与覆盖 HWND,一致
+21,手势,鼠标钩子/DTW/全屏豁免,低级鼠标钩子 + DTW 匹配 + 全屏豁免,完整实现并通过手势与全屏单元测试,一致
+22,视觉,轨迹 HUD 与背景采样,分层窗口绘制 + 背景采样,DIB UpdateLayeredWindow 实机通过；32 位顶向下 BMP 不设 WDA_EXCLUDEFROMCAPTURE,一致
+23,系统,单实例 IPC 与托盘,Local\Lite2alls.v1.<SID> 互斥体 + 命名管道 + 托盘,DACL 命名管道往返 ACK 通过；RT_RCDATA(101) 托盘图标,已通过
+24,系统,命令行参数兼容,全部启动/唤醒/设置/搜索/预览/退出/重启参数,支持全部 13 个参数 + --data-dir + --help,一致
+25,更新,在线更新安全校验,GitHub Release 压缩包校验与替换,过滤 rust + -win-x64.zip，校验 5 个必需文件并显式拒绝 Lite2alls.exe。xkcxkc/lite2alls 独立 rust 分支，Lite2allsRust-v2.0.0-win-x64.zip（1378418 B）,已强化

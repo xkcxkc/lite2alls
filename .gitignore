@@ -1,16 +1,20 @@
-# Build outputs & third-party binary dependencies
-dist/
-lib/
-*.dll
-*.exe
+# Rust build & local temp outputs
+/target/
+/.build/
+/.build-tmp/
+/vendor/
+/dist/
+/*.exe
+/*.dll
+/*.zip
 *.pdb
 *.log
 *.tmp
 
-# Generated verification screenshots
-src/App/preview/
+# Keep bundled native WebView2Loader.dll under assets/ for one-click build
+!assets/WebView2Loader.dll
 
-# IDE / OS files
+# IDE / OS
 .vs/
 .vscode/
 Thumbs.db

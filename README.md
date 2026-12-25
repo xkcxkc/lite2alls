@@ -1,83 +1,116 @@
-# Lite2alls
+# Lite2allsRust (v2.0.0)
 
-一款面向 Windows 的轻量级桌面效率工具，将应用启动台、全局鼠标手势、空格文件快速预览与全局快速搜索整合在同一个常驻托盘程序中。
+独立分支为 [xkcxkc/lite2alls 的 `rust` 分支](https://github.com/xkcxkc/lite2alls/tree/rust)。发布包 `Lite2allsRust-v2.0.0-win-x64.zip` 共 1,378,418 B。
 
-名称取自 **Lite**（轻量）+ **All**（整合常用效率功能）+ **2alls**（谐音 *tools*）。
+本次复核了 Rust 版文件大小、75 项 Cargo 测试及设置页 JS 语法。C# 基线、运行时自检和性能数据沿用 v1.2.5 历史记录。
 
-## 主要功能
+基于 Rust 完整重写的 **Lite2alls v1.2.5**（Windows x64 GNU 原生宿主 + 动态 `WebView2Loader.dll` COM 绑定），沿用原版零依赖 `web/`（HTML / CSS / JS / WebGL2 液态玻璃）界面，彻底移除 C#、.NET Framework 4.8、WinForms 与托管 WebView2 程序集（`Microsoft.Web.WebView2.Core.dll`、`Microsoft.Web.WebView2.WinForms.dll`）。
 
-### 应用启动台
-- 分类收纳常用软件、快捷方式和文件夹，适合习惯隐藏桌面图标的用户随时呼出启动
-- 支持拖拽添加项目、拼音首字母搜索、自定义排序与编辑
-- 支持从 GeekDesk 导入现有分类和应用配置（仅读取原数据，不修改源目录）
+## 运行环境要求
 
-### 全局鼠标手势
-- 按住鼠标右键滑动即可触发预设动作，并提供实时轨迹与提示反馈
-- 支持呼出启动台、快速预览选中文件、启动程序、模拟快捷键、打开设置等动作
-- 内置手势录制与管理面板，可自由增删和调整手势
+- Windows 10 / 11 x64
+- **Microsoft Edge WebView2 Runtime**（本机已验证 `159.0.4402.78`）
+- **无需 .NET Framework 4.8**，分发目录仅包含 `Lite2allsRust.exe`、`WebView2Loader.dll` 与 `web/`
 
-### 文件快速预览
-- 在资源管理器或桌面选中文件后，按下 `Space`（支持自定义快捷键）即可直接预览，无需等待对应软件启动
-- 支持常见文件与目录：
-  - 图片、音频、视频、PDF
-  - Markdown、HTML（支持渲染视图与源码切换）、纯文本、代码与 CSV
-  - Office 文档（Word / Excel / PowerPoint）
-  - CAD 图纸（`.dwg` 缩略图与版本信息、`.dxf` 矢量视图）
-  - 文件夹（快速浏览目录内容与结构）
-- 支持方向键快速切换同目录下的文件或子文件夹，窗口大小会按内容类型自动适配，也支持手动拖动缩放
+## 与原版 C# Lite2alls (v1.2.5) 实测对比
 
-### 全局快速搜索
-- 连续轻按两次 `Ctrl` 呼出搜索框，支持多词组合、拼音首字母与路径片段，同时搜索本地文件、文件夹与启动台应用
-- 资源管理器内直接键入字母或数字可在文件列表右下角呼出搜索栏，本文件夹内命中项支持悬停或方向键实时定位选中
-- 打开或保存文件对话框时自动在底部悬挂搜索栏，支持一键跳转到已打开的资源管理器目录；在对话框与资源管理器间切回时支持自动快速切换目录（Quick Switch）
-- 搜索结果支持 `Enter` 打开、`Ctrl+Enter` 定位、`Ctrl+P` / `Alt+Space` 直接调用快览预览
+| 指标 | C# Lite2alls v1.2.5 | Lite2allsRust v2.0.0 |
+| --- | --- | --- |
+| 运行时依赖 | .NET Framework 4.8 + WebView2 Runtime | 仅 WebView2 Runtime |
+| 主程序体积 | `Lite2alls.exe` 735,744 B (0.70 MiB) | `Lite2allsRust.exe` 2,124,288 B (2.03 MiB, LTO + strip) |
+| 托管/原生附带 DLL | Core 603,712 B + WinForms 38,488 B + Loader 165,968 B | 仅 `WebView2Loader.dll` 165,968 B |
+| `dist/` 总体积 | 35 文件，1.69 MiB | 33 文件，2,522,418 B (2.41 MiB) |
+| PE 资源内嵌 | WinForms/csc 资源 | 纯 Rust COFF `.rsrc` 生成器（无 `windres.exe` 依赖） |
+| 单元 / 兼容测试 | 53 项 | 75 项（67 项核心兼容 + 8 项原生 Win32 测试），0 警告 |
+| 桌面自检 (`--test`) | — | 10/10 通过（含实机 WebView2 COM 与 `getState` RPC 往返） |
+| 200k 索引 Top-K 查询 | — | **8.80 ms** |
+| 真实 `search.idx` (937,786 条) | 42,760,613 B (889,028 文件 + 48,758 目录) | 加载 **359.0 ms**，查询 **31.0 ms**，字节级读写一致 |
+| 真实 `config.json` (Schema v3) | 3 分类 / 9 规则 / 8 模板 / 32 排除目录 | 只读往返 0 缺失 / 0 偏差 |
+| 前端静态校验 (`validate.mjs`) | 通过 | settingsView.js 已通过 node --check |
 
-### 界面与配置
-- 提供液态玻璃（Liquid Glass）与毛玻璃两种外观风格，可在设置中调整模糊、透明度等参数
-- 单进程、单托盘图标运行，启动台、手势、快览与搜索共享统一设置界面
-- 内置一键在线更新（设置页「系统与更新」或托盘菜单「检查更新」），支持系统代理与可选 GitHub 加速镜像，下载后自动校验 SHA-256 并安全重启替换，保留本地配置与缓存
+完整 25 项功能与性能对比见 [comparison.csv](comparison.csv)。
 
-## 下载使用
+## 目录结构
 
-前往 [Releases](https://github.com/xkcxkc/lite2alls/releases) 下载最新便携压缩包，解压后直接运行 `Lite2alls.exe` 即可。
-
-## 运行环境
-
-- Windows 10 / 11（64 位）
-- .NET Framework 4.8（系统通常已内置）
-- Microsoft Edge WebView2 Runtime
-- 预览 Excel / PowerPoint 原生视图需本机已安装 Microsoft Office
-
-## 从源码构建
-
-仓库仅包含源码与图标资源。构建前请先从 NuGet 包 `Microsoft.Web.WebView2`（版本 `1.0.2903.40`）中提取以下 3 个文件放入 `lib\webview2\` 目录：
-
-- `Microsoft.Web.WebView2.Core.dll`
-- `Microsoft.Web.WebView2.WinForms.dll`
-- `WebView2Loader.dll`
-
-然后使用 Windows 自带的 `.NET Framework 4.8` 编译器（`csc.exe`）直接编译，无需安装 Visual Studio：
-
-```bat
-git clone https://github.com/xkcxkc/lite2alls.git
-cd lite2alls
-build.cmd
+```text
+Lite2allsRust/
+├── Lite2allsRust.exe          # 根目录便携可执行文件（Release, LTO + strip）
+├── WebView2Loader.dll         # WebView2 原生加载器（165,968 B）
+├── dist/
+│   └── Lite2allsRust/         # 完整发布目录（exe + WebView2Loader.dll + web/）
+├── src/
+│   ├── core/                  # 纯 Rust 核心层（配置/迁移/搜索索引/拼音/DTW/DOCX/CAD/更新逻辑）
+│   ├── native/                # Win32/COM/钩子/后台扫描/拖放/HUD/背景采样/Range 流/更新器
+│   ├── host/                  # WebView2 COM 绑定、资源服务、托盘、三大宿主窗口、控制器与自检
+│   ├── lib.rs
+│   └── main.rs
+├── tests/
+│   ├── parity_tests.rs        # 67 项 C# 行为等价与边界兼容测试
+│   └── native_tests.rs        # 8 项原生 Win32/COM/流/扫描测试
+├── assets/                    # 应用图标、托盘图标、清单与 WebView2Loader.dll
+├── web/                       # 含 Rust 版设置页的 31 个前端静态文件
+├── build.rs                   # 纯 Rust x86_64 COFF .rsrc 内嵌资源生成器
+├── build.py / build.cmd       # 可复现构建脚本（自动复用或按需下载校验 GNU 1.85.0）
+├── Cargo.toml / Cargo.lock
+└── comparison.csv             # 25 项功能与性能对比清单
 ```
 
-编译完成后，可执行文件与运行所需依赖位于 `dist\Lite2alls\` 目录。
+## 使用方式
 
-## 命令行参数
+> **重要提示**：Rust 版与 C# 版共享单实例互斥体 `Local\Lite2alls.v1.<SID>` 与用户数据目录 `%LOCALAPPDATA%\Lite2alls\`。启动 `Lite2allsRust.exe` 前，请先退出正在运行的 C# 版 `Lite2alls.exe`。
+
+直接运行：
+
+```powershell
+.\dist\Lite2allsRust\Lite2allsRust.exe
+```
+
+（或根目录便携副本 `.\Lite2allsRust.exe`，两者二进制完全一致，需同目录存在 `WebView2Loader.dll` 与 `web/`。）
+
+### 命令行参数
 
 | 参数 | 说明 |
 | --- | --- |
-| `--show` | 打开启动台（默认） |
-| `--background` | 后台静默启动到系统托盘 |
-| `--toggle` | 切换启动台显示或隐藏 |
-| `--settings` | 打开设置界面 |
-| `--search` | 打开全局快速搜索 |
-| `--preview <path>` | 直接预览指定文件或文件夹 |
-| `--exit` | 退出当前运行中的实例 |
+| `--show` | 启动或唤醒主启动器面板 |
+| `--background` | 后台静默启动至托盘 |
+| `--toggle` | 切换启动器显隐 |
+| `--settings` | 打开主设置页 |
+| `--peek-settings` | 打开快速预览设置页 |
+| `--search` | 唤起全局快速搜索 |
+| `--search-settings` | 打开搜索设置页 |
+| `--preview <path>` | 直接使用快速预览打开指定文件 |
+| `--exit` | 通知正在运行的实例退出 |
+| `--relaunch` | 通知实例重启 |
+| `--data-dir <dir>` | 指定隔离的数据目录（不影响默认 `%LOCALAPPDATA%\Lite2alls\`） |
+| `--screenshot <dir>` | 初始化预览模式截图目录 |
+| `--test` | 运行 10 项实机自检（隔离临时目录，只读校验真实配置与索引） |
+| `--help` / `-h` | 显示版本与帮助 |
 
-## 数据目录
+## 自检与验证
 
-配置文件、图标缓存与本地搜索索引保存在 `%LOCALAPPDATA%\Lite2alls\`。
+```powershell
+.\dist\Lite2allsRust\Lite2allsRust.exe --test
+```
+
+包含 10 项校验：PE 内嵌资源（`RT_MANIFEST`/`RT_GROUP_ICON`/`RT_RCDATA`）、Shell 图标提取、LNK `SLDF_RUNAS_USER` 标记、单实例 IPC 命名管道与 DACL、目录索引扫描与监听、200k Top-K 查询基准、手势轨迹/HUD 分层窗口、背景采样 BMP 与亮度、真实用户 `config.json`/`search.idx` 只读兼容、以及真实 WebView2 Runtime COM 初始化与 `getState` RPC 往返。
+
+## 在线更新安全保护
+
+Rust 版更新逻辑校验 5 个必需载荷文件（`Lite2allsRust.exe`、`WebView2Loader.dll`、`web/index.html`、`web/peek.html`、`web/search.html`），并主动过滤包含 `rust` 且以 `-win-x64.zip` 结尾的 Release 资产，显式拒绝包含 `Lite2alls.exe` 的旧 C# 压缩包，避免误覆盖。
+
+## 从源码重新构建
+
+仓库已清理 `target/`、`.build/` 与 `vendor/` 中间文件，仅保留干净源码与锁定的 `Cargo.lock`。如需重新编译：
+
+```cmd
+build.cmd
+```
+
+或使用参数：
+
+```powershell
+python build.py              # 自动使用本机 rustc/cargo，否则下载并校验 GNU 1.85.0 到 .build-tmp\
+python build.py --portable   # 强制使用隔离的 GNU 1.85.0 工具链
+python build.py --offline    # 离线构建（需自备 vendor/ 或 CARGO_HOME 缓存）
+python build.py --clean      # 构建并自检通过后自动清理 target/ 与 .build-tmp/
+```
