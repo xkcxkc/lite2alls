@@ -13,6 +13,7 @@ use crate::host::webview::{
     set_resource_response_from_resp, CoreWebView2Color, WebViewHost,
 };
 use crate::native::backdrop::{BackdropCapture, ScreenRect};
+use crate::native::explorer::check_open_explorer_view_order;
 use crate::native::icons::{extract_search_icon_png, ShellIconExtractor};
 use crate::native::ipc::SingleInstanceIpc;
 use crate::native::launcher::has_lnk_run_as_user;
@@ -758,6 +759,15 @@ pub fn run_self_test() -> i32 {
         }
         Ok(format!("dual={dual_counts:?}->mid={mid_counts:?}->final={final_counts:?}, peek={pr_val}"))
     })());
+
+    // 仅枚举当前资源管理器视图并核对路径顺序。
+    check(
+        "Explorer View Order (Read Only)",
+        check_open_explorer_view_order().map(|count| match count {
+            Some(count) => format!("已对照视图索引核验 {count} 条路径"),
+            None => "跳过：没有打开的资源管理器窗口".into(),
+        }),
+    );
 
     let _ = fs::remove_dir_all(&test_dir);
     println!("=== Self-Test Summary: {passed} passed, {failed} failed ===");

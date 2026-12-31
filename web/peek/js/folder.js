@@ -66,8 +66,10 @@ export function folderView(ctx, visit, rowAction, state) {
       '（'+dirs+' 文件夹 · '+(data.Items.length-dirs)+' 文件）');
     if (data.InaccessibleCount) direct.textContent += ' · '+data.InaccessibleCount+' 项受限';
     const rows = document.createDocumentFragment();
-    for (const f of data.Items) {
-      if (!f.Name.toLowerCase().includes(input.value.trim().toLowerCase())) continue;
+    const query = input.value.trim().toLowerCase();
+    const items = data.Items.filter(f => f.Name.toLowerCase().includes(query));
+    const orderedPaths = items.filter(f => !f.IsDirectory).map(f => f.FullPath);
+    for (const f of items) {
       const type = f.IsDirectory ? '文件夹' : f.Name.match(/\.([^.]+)$/)?.[1]?.toUpperCase() || '文件';
       const name = el('span','truncate',f.Name);
       name.title = f.FullPath;
@@ -79,7 +81,7 @@ export function folderView(ctx, visit, rowAction, state) {
         el('span','bytes',f.IsDirectory?'—':size(f.Size)),el('time','',date(f.ModifiedUtc)),actions);
       row.tabIndex = 0;
       row.ariaLabel = f.Name;
-      const enter = () => visit(f.FullPath).catch(toast);
+      const enter = () => visit(f.FullPath,f.IsDirectory ? undefined : orderedPaths).catch(toast);
       row.onclick = () => f.IsDirectory ? row.focus() : enter();
       if (f.IsDirectory) row.ondblclick = enter;
       row.onkeydown = e => {

@@ -16,7 +16,7 @@ use crate::native::backdrop::BackdropCapture;
 use crate::native::file_dialog::{DialogWatchEvent, FileDialogWatcher};
 use crate::native::ipc::SingleInstanceIpc;
 use crate::native::keyboard_hook::{
-    KeyboardHookService, WM_EXPLORER_TYPE, WM_PEEK_TRIGGER, WM_SEARCH_TRIGGER,
+    KeyboardHookService, WM_EXPLORER_TYPE, WM_PEEK_TRIGGER, WM_SEARCH_PEEK, WM_SEARCH_TRIGGER,
 };
 use crate::native::mouse_hook::{GestureCommand, MouseHookService};
 use crate::native::scanner::{DirectoryIndexProvider, SharedFileIndex};
@@ -54,6 +54,8 @@ thread_local! {
     static ACTIVE_CONTROLLER: RefCell<Option<*mut AppRuntime>> = const { RefCell::new(None) };
 }
 
+type PendingPreview = (String, Option<(isize, bool)>);
+
 struct SharedState {
     state: RwLock<AppState>,
     store: Mutex<AtomicConfigStore>,
@@ -64,7 +66,7 @@ struct SharedState {
     main_hwnd: Mutex<isize>,
     pending_ipc: Mutex<Vec<Vec<String>>>,
     pending_gestures: Mutex<Vec<GestureCommand>>,
-    pending_preview_path: Mutex<Option<String>>,
+    pending_preview: Mutex<Option<PendingPreview>>,
     pending_settings_route: Mutex<Option<(String, Option<String>)>>,
     pending_launcher_handoff: Mutex<Option<(RECT, bool, Option<RECT>)>>,
     pending_state_commit: Mutex<Option<(AppState, AppState)>>,
@@ -359,10 +361,32 @@ impl SearchCallbacks for CallbacksImpl {
         }
     }
     fn open_preview(&self, path: &str) {
-        if let Ok(mut g) = self.0.pending_preview_path.lock() {
-            *g = Some(path.to_string());
+        self.open_preview_with_source(path, None);
+    }
+    fn open_preview_with_source(&self, path: &str, explorer_source: Option<(HWND, bool)>) {
+        if let Ok(mut pending) = self.0.pending_preview.lock() {
+            let source = explorer_source.map(|(hwnd, desktop)| (hwnd.0 as isize, desktop));
+            *pending = Some((path.to_string(), source));
         }
         self.0.post_main(WM_CTRL_OPEN_PREVIEW, 0, 0);
+    }
+    fn set_search_active(&self, active: bool) {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                if let Some(ref kb) = unsafe { &(*ptr).kb_hook } {
+                    kb.set_search_active(active);
+                }
+            }
+        });
+    }
+    fn set_search_composing(&self, composing: bool) {
+        ACTIVE_CONTROLLER.with(|cell| {
+            if let Some(ptr) = *cell.borrow() {
+                if let Some(ref kb) = unsafe { &(*ptr).kb_hook } {
+                    kb.set_search_composing(composing);
+                }
+            }
+        });
     }
     fn open_settings(&self, section: &str) {
         PeekCallbacks::open_main_settings(self, section)
@@ -493,6 +517,9 @@ unsafe extern "system" fn search_wnd_proc(
                     rt.search.toggle_global();
                 }
                 handled = Some(LRESULT(0));
+            } else if msg == WM_SEARCH_PEEK {
+                rt.search.trigger_preview_selected();
+                handled = Some(LRESULT(0));
             } else if msg == WM_EXPLORER_TYPE {
                 if !*rt.shared.kb_hook_paused_search.lock().unwrap() {
                     let ch = char::from_u32(wparam.0 as u32).unwrap_or('a');
@@ -542,6 +569,7 @@ impl AppRuntime {
 
     fn open_peek(&mut self, path: &str) {
         self.ensure_peek_webview();
+        self.peek.source_hwnd = None;
         let _ = self.peek.open_file(path, None, None, false);
     }
 
@@ -789,9 +817,11 @@ impl AppRuntime {
                 Some(LRESULT(0))
             }
             WM_CTRL_OPEN_PREVIEW => {
-                let path_opt = self.shared.pending_preview_path.lock().unwrap().take();
-                if let Some(p) = path_opt {
-                    self.open_peek(&p);
+                let pending = self.shared.pending_preview.lock().unwrap().take();
+                if let Some((path, source)) = pending {
+                    self.ensure_peek_webview();
+                    let source = source.map(|(raw, desktop)| (HWND(raw as *mut _), desktop));
+                    let _ = self.peek.open_from_search(&path, source);
                 }
                 Some(LRESULT(0))
             }
@@ -902,7 +932,7 @@ pub fn run_app(paths: AppPaths, initial_args: Vec<String>, preview_mode: bool) -
         main_hwnd: Mutex::new(0),
         pending_ipc: Mutex::new(Vec::new()),
         pending_gestures: Mutex::new(Vec::new()),
-        pending_preview_path: Mutex::new(None),
+        pending_preview: Mutex::new(None),
         pending_settings_route: Mutex::new(None),
         pending_launcher_handoff: Mutex::new(None),
         pending_state_commit: Mutex::new(None),

@@ -1,3 +1,4 @@
+use lite2alls_rust::core::hotkey::DoubleCtrlDetector;
 use lite2alls_rust::core::models::{default_state, GlassSettings, SearchSettings};
 use lite2alls_rust::core::paths::AppPaths;
 use lite2alls_rust::core::store::AtomicConfigStore;
@@ -9,8 +10,10 @@ use lite2alls_rust::host::search_host::{
 use lite2alls_rust::native::backdrop::{
     compute_luminance_from_bgra, BackdropCapture, ScreenRect,
 };
+use lite2alls_rust::native::explorer::{paths_equal_ci, same_directory};
 use lite2alls_rust::native::file_dialog::is_save_dialog_label;
 use lite2alls_rust::native::ipc::{valid_args, SingleInstanceIpc};
+use lite2alls_rust::native::keyboard_hook::should_intercept_search_peek;
 use lite2alls_rust::native::launcher::has_lnk_run_as_user;
 use lite2alls_rust::native::office::resolve_clsid;
 use lite2alls_rust::native::overlay::render_hud_bgra;
@@ -36,6 +39,82 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
     ));
     let _ = fs::create_dir_all(&d);
     d
+}
+
+#[test]
+fn search_peek_requires_plain_ctrl_space_in_active_foreground_search() {
+    const CTRL: u8 = 1 << 0;
+    const ALT: u8 = 1 << 1;
+    const SHIFT: u8 = 1 << 2;
+    const WIN: u8 = 1 << 3;
+    const SEARCH_ACTIVE: u8 = 1 << 4;
+    const SEARCH_COMPOSING: u8 = 1 << 5;
+    const SEARCH_FOREGROUND: u8 = 1 << 6;
+
+    for vk in [0x20, 0x41] {
+        for flags in 0..=0b111_1111 {
+            let has = |flag| flags & flag != 0;
+            let expected = vk == 0x20 && flags == (CTRL | SEARCH_ACTIVE | SEARCH_FOREGROUND);
+            assert_eq!(
+                should_intercept_search_peek(
+                    vk,
+                    has(CTRL),
+                    has(ALT),
+                    has(SHIFT),
+                    has(WIN),
+                    has(SEARCH_ACTIVE),
+                    has(SEARCH_COMPOSING),
+                    has(SEARCH_FOREGROUND),
+                ),
+                expected,
+                "按键 {vk:#x}，状态 {flags:07b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ctrl_space_interrupts_pending_double_ctrl() {
+    const CTRL: i32 = 0xA2;
+    const SPACE: i32 = 0x20;
+    const INTERVAL_MS: i64 = 300;
+
+    for intercepted in [false, true] {
+        let detector = DoubleCtrlDetector::default();
+        assert!(!detector.on_key(CTRL, true, 10, INTERVAL_MS));
+        assert!(!detector.on_key(CTRL, false, 40, INTERVAL_MS));
+
+        assert!(!detector.on_key(CTRL, true, 100, INTERVAL_MS));
+        assert!(!detector.on_key(SPACE, true, 120, INTERVAL_MS));
+        if intercepted {
+            detector.reset();
+        }
+        assert!(!detector.on_key(SPACE, false, 140, INTERVAL_MS));
+        assert!(!detector.on_key(CTRL, false, 160, INTERVAL_MS));
+
+        assert!(!detector.on_key(CTRL, true, 200, INTERVAL_MS));
+        assert!(!detector.on_key(CTRL, false, 240, INTERVAL_MS));
+        assert!(!detector.on_key(CTRL, true, 280, INTERVAL_MS));
+        assert!(detector.on_key(CTRL, false, 320, INTERVAL_MS));
+    }
+}
+
+#[test]
+fn explorer_paths_compare_slashes_case_and_drive_roots() {
+    for (left, right, expected) in [
+        (r"C:\Work\项目\report.TXT", "c:/work/项目/REPORT.txt", true),
+        (r"C:\Work\项目\", "c:/work/项目", true),
+        (r"C:\", "c:/", true),
+        (r"C:\", "C:", false),
+        (r"C:\Work\one.txt", r"C:\Work\two.txt", false),
+        (r"C:\Work", r"C:\Work2", false),
+        ("", "", false),
+    ] {
+        assert_eq!(paths_equal_ci(left, right), expected, "{left:?} / {right:?}");
+        assert_eq!(same_directory(left, right), expected, "{left:?} / {right:?}");
+    }
+    assert!(paths_equal_ci("C://", r"c:\"));
+    assert!(!paths_equal_ci("C://", "C:"));
 }
 
 #[test]

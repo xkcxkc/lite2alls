@@ -132,12 +132,13 @@ bar.ondblclick = e => {
 };
 window.addEventListener('blur',endDrag);
 
-async function navigate(path, stack, mode, transient = false) {
+async function navigate(path, stack, mode, transient = false, orderedPaths) {
   const request = {path,stack,mode,transient};
   target = request;
   const before = revision;
   try {
-    const result = mode ? await call('setWordPreviewMode',{mode}) : await call('previewPath',{path});
+    const params = orderedPaths?.length ? {path,orderedPaths} : {path};
+    const result = mode ? await call('setWordPreviewMode',{mode}) : await call('previewPath',params);
     if (before === revision && target === request) {
       changed(result);
       echoed = {path,token:result.token,mode:result.wordMode,until:performance.now()+3000};
@@ -145,8 +146,8 @@ async function navigate(path, stack, mode, transient = false) {
     return result;
   } finally { if (target === request) target = null; }
 }
-function visit(path) {
-  return navigate(path,[...history,ctx.p.metadata.FullPath]);
+function visit(path, orderedPaths) {
+  return navigate(path,[...history,ctx.p.metadata.FullPath],undefined,false,orderedPaths);
 }
 async function rowAction(path, explorer) {
   const folder = ctx.p.metadata.FullPath, stack = history;

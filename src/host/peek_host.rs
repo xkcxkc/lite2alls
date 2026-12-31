@@ -13,7 +13,10 @@ use crate::host::webview::{
     set_resource_response_from_resp, CoreWebView2Color, WebMessageInfo, WebViewHost,
 };
 use crate::native::backdrop::ScreenRect;
-use crate::native::explorer::{get_selection_context, select_path_in_explorer};
+use crate::native::explorer::{
+    get_selection_context, get_view_ordered_paths, select_path_in_explorer_if_current,
+    step_in_explorer_view_with_status,
+};
 use crate::native::icons::{has_per_file_icon, ShellIconExtractor};
 use crate::native::office::OfficePreviewHost;
 use crate::native::range_stream::RANGE_LIMIT;
@@ -85,7 +88,7 @@ pub struct PeekHost {
     office_loaded_path: Option<String>,
     office_stage_logical: Option<(f64, f64, f64, f64)>,
     pub last_path: Option<String>,
-    source_hwnd: Option<(HWND, bool)>,
+    pub(crate) source_hwnd: Option<(HWND, bool)>,
     navigator: SiblingNavigator,
     current_payload: Option<Value>,
     ext_icon_cache: Mutex<HashMap<String, String>>,
@@ -516,10 +519,30 @@ impl PeekHost {
     }
 
     pub fn open_from_explorer(&mut self, explorer_hwnd: HWND, is_desktop: bool) {
-        self.source_hwnd = Some((explorer_hwnd, is_desktop));
         if let Some(ctx) = get_selection_context(explorer_hwnd, is_desktop) {
+            self.source_hwnd = Some((explorer_hwnd, is_desktop));
             let _ = self.open_file(&ctx.selected_path, None, ctx.ordered_paths.as_deref(), false);
         }
+    }
+
+    pub fn open_from_search(
+        &mut self,
+        path: &str,
+        explorer_source: Option<(HWND, bool)>,
+    ) -> Result<Value, String> {
+        self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        let ordered = explorer_source.and_then(|(hwnd, is_desktop)| {
+            let parent = Path::new(path).parent().and_then(Path::to_str);
+            get_view_ordered_paths(hwnd, is_desktop, parent)
+        });
+        let previous_source = std::mem::replace(&mut self.source_hwnd, explorer_source);
+        let result = self.open_file(path, None, ordered.as_deref(), false);
+        if result.is_ok() {
+            self.sync_explorer_selection(path.to_owned());
+        } else {
+            self.source_hwnd = previous_source;
+        }
+        result
     }
 
     pub fn open_file(
@@ -529,6 +552,9 @@ impl PeekHost {
         ordered_siblings: Option<&[String]>,
         keep_order: bool,
     ) -> Result<Value, String> {
+        if !keep_order || self.last_path.as_deref() != Some(path) {
+            self.sync_seq.fetch_add(1, Ordering::AcqRel);
+        }
         let p = Path::new(path);
         if !p.exists() {
             return Err(format!("文件或目录不存在: {path}"));
@@ -614,6 +640,8 @@ impl PeekHost {
         } else {
             self.navigator.sync_to_file(p)
         };
+        self.callbacks
+            .set_peek_arrows(nav.as_ref().is_some_and(|n| n.total > 1), false);
 
         let parent_path = p.parent().map(|d| d.to_string_lossy().to_string());
         let payload = json!({
@@ -765,30 +793,43 @@ impl PeekHost {
     }
 
     pub fn step_sibling(&mut self, delta: i32) -> Result<Value, String> {
-        if !self.visible {
+        if !self.visible || delta == 0 {
             return Ok(json!(false));
         }
-        let Some(next) = self.navigator.step(delta) else {
+        let mut explorer_step = None;
+        if !self.navigator.is_custom_order() {
+            if let (Some((hwnd, is_desktop)), Some(current)) = (self.source_hwnd, &self.last_path) {
+                let directory = Path::new(current).is_dir();
+                explorer_step =
+                    step_in_explorer_view_with_status(hwnd, is_desktop, current, directory, delta);
+            }
+        }
+        let Some(next) = explorer_step.unwrap_or_else(|| {
+            self.navigator
+                .step(delta)
+                .map(|p| p.to_string_lossy().into_owned())
+        }) else {
             return Ok(json!(false));
         };
-        let next_str = next.to_string_lossy().to_string();
-        let res = self.open_file(&next_str, None, None, true)?;
-        // v1.2.5: reverse-sync Explorer selection (sequence-guarded against stale races)
-        if let Some((exp_hwnd, is_desk)) = self.source_hwnd {
-            let seq = self.sync_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            let sync_seq = self.sync_seq.clone();
-            let p_clone = next_str.clone();
-            let raw = exp_hwnd.0 as isize;
-            let _ = std::thread::Builder::new()
-                .name("Lite2alls.PeekSync".into())
-                .spawn(move || {
-                    if sync_seq.load(Ordering::Acquire) != seq {
-                        return;
-                    }
-                    let _ = select_path_in_explorer(HWND(raw as *mut _), is_desk, &p_clone);
-                });
-        }
-        Ok(res)
+        let result = self.open_file(&next, None, None, true)?;
+        self.sync_explorer_selection(next);
+        Ok(result)
+    }
+
+    fn sync_explorer_selection(&self, path: String) {
+        let Some((hwnd, is_desktop)) = self.source_hwnd else {
+            return;
+        };
+        let seq = self.sync_seq.load(Ordering::Acquire);
+        let sync_seq = self.sync_seq.clone();
+        let raw = hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("Lite2alls.PeekSync".into())
+            .spawn(move || {
+                select_path_in_explorer_if_current(
+                    HWND(raw as *mut _), is_desktop, &path, &sync_seq, seq,
+                );
+            });
     }
 
     pub fn post(&self, v: &Value) {
@@ -834,7 +875,17 @@ impl PeekHost {
             "previewPath" => {
                 let path = req_str("path")?;
                 let wm = p.get("wordMode").and_then(Value::as_str);
-                self.open_file(&path, wm, None, false)
+                let ordered = p.get("orderedPaths").and_then(Value::as_array).map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                });
+                let ordered = ordered.as_deref().filter(|paths| !paths.is_empty());
+                let result = self.open_file(&path, wm, ordered, false)?;
+                self.source_hwnd = None;
+                Ok(result)
             }
             "setWordPreviewMode" => {
                 let mode = req_str("mode")?;

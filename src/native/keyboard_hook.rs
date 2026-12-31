@@ -19,12 +19,16 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 pub const WM_PEEK_TRIGGER: u32 = 0x8000 + 41;
 pub const WM_SEARCH_TRIGGER: u32 = 0x8000 + 42;
 pub const WM_EXPLORER_TYPE: u32 = 0x8000 + 43;
+pub const WM_SEARCH_PEEK: u32 = 0x8000 + 44;
 
 struct SharedKeyboardState {
     peek_host: AtomicIsize,
     search_host: AtomicIsize,
     enabled: AtomicBool,
     search_enabled: AtomicBool,
+    search_active: AtomicBool,
+    search_composing: AtomicBool,
+    consume_space_until_up: AtomicBool,
     explorer_type_to_search: AtomicBool,
     navigation: AtomicBool,
     recording: AtomicBool,
@@ -49,12 +53,39 @@ fn key_down(vk: i32) -> bool {
     unsafe { GetAsyncKeyState(vk) < 0 }
 }
 
+fn is_ctrl_space(vk: i32, ctrl: bool, alt: bool, shift: bool, win: bool) -> bool {
+    vk == 0x20 && ctrl && !alt && !shift && !win
+}
+
+pub fn should_intercept_search_peek(
+    vk: i32,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    search_active: bool,
+    search_composing: bool,
+    search_fg: bool,
+) -> bool {
+    is_ctrl_space(vk, ctrl, alt, shift, win) && search_active && !search_composing && search_fg
+}
+
+fn consume_captured_space(captured: &AtomicBool, vk: i32, down: bool, up: bool) -> bool {
+    if vk != 0x20 || !(down || up) || !captured.load(Ordering::Acquire) {
+        return false;
+    }
+    if up {
+        captured.store(false, Ordering::Release);
+    }
+    true
+}
+
 unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let hhook = HHOOK(GLOBAL_KB_HOOK.load(Ordering::Acquire) as *mut _);
     if code >= 0 {
         let state = GLOBAL_KB_STATE.lock().ok().and_then(|g| g.clone());
         if let Some(st) = state {
-            if !st.recording.load(Ordering::Acquire) && !st.stopped.load(Ordering::Acquire) {
+            if !st.stopped.load(Ordering::Acquire) {
                 let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 // Ignore injected keys (LLKHF_INJECTED = 0x10)
                 if (info.flags.0 & 0x10) == 0 {
@@ -62,6 +93,14 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                     let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
                     let vk = info.vkCode as i32;
+                    // 已拦截的空格保持到实际松开，期间切换焦点或开始录制也不会泄漏重复按键。
+                    if consume_captured_space(&st.consume_space_until_up, vk, down, up) {
+                        return LRESULT(1);
+                    }
+                    if st.recording.load(Ordering::Acquire) {
+                        return CallNextHookEx(hhook, code, wparam, lparam);
+                    }
+
                     let ctrl = matches!(vk, 0x11 | 0xA2 | 0xA3);
                     let search_on = st.search_enabled.load(Ordering::Acquire);
 
@@ -80,10 +119,15 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         }
                     }
 
+                    if search_on && down && vk == 0x20 && dispatch_search_peek(&st, vk) {
+                        return LRESULT(1);
+                    }
+
                     if search_on
                         && down
                         && ctrl
-                        && (key_down(16)
+                        && (st.consume_space_until_up.load(Ordering::Acquire)
+                            || key_down(16)
                             || key_down(18)
                             || key_down(91)
                             || key_down(92)
@@ -129,7 +173,11 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
                         }
                     }
 
-                    if st.enabled.load(Ordering::Acquire) && down && !ctrl && dispatch_peek(&st, vk)
+                    let peek_enabled = st.enabled.load(Ordering::Acquire);
+                    if down
+                        && !ctrl
+                        && (peek_enabled || search_on && vk == 0x20)
+                        && dispatch_peek(&st, vk, peek_enabled)
                     {
                         return LRESULT(1);
                     }
@@ -140,7 +188,38 @@ unsafe extern "system" fn kb_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM
     CallNextHookEx(hhook, code, wparam, lparam)
 }
 
-fn dispatch_peek(st: &SharedKeyboardState, vk: i32) -> bool {
+fn dispatch_search_peek(st: &SharedKeyboardState, vk: i32) -> bool {
+    let search_active = st.search_active.load(Ordering::Acquire);
+    if !search_active {
+        return false;
+    }
+
+    let search_hwnd = HWND(st.search_host.load(Ordering::Acquire) as *mut _);
+    let fg = get_foreground_window();
+    let search_fg = !search_hwnd.0.is_null()
+        && (fg == search_hwnd || unsafe { GetAncestor(fg, GA_ROOTOWNER) } == search_hwnd);
+    if !should_intercept_search_peek(
+        vk,
+        key_down(17),
+        key_down(18),
+        key_down(16),
+        key_down(91) || key_down(92),
+        search_active,
+        st.search_composing.load(Ordering::Acquire),
+        search_fg,
+    ) {
+        return false;
+    }
+
+    st.detector.reset();
+    st.consume_space_until_up.store(true, Ordering::Release);
+    unsafe {
+        let _ = PostMessageW(search_hwnd, WM_SEARCH_PEEK, WPARAM(0), LPARAM(0));
+    }
+    true
+}
+
+fn dispatch_peek(st: &SharedKeyboardState, vk: i32, peek_enabled: bool) -> bool {
     let spec = match st.hotkey.read() {
         Ok(g) => g.clone(),
         Err(_) => return false,
@@ -160,7 +239,7 @@ fn dispatch_peek(st: &SharedKeyboardState, vk: i32) -> bool {
     if peek_fg && (st.suppressed.load(Ordering::Acquire) || st.input_focused.load(Ordering::Acquire)) {
         return false;
     }
-    if vk != spec.virtual_key && !(peek_fg && vk == 27) && !arrow {
+    if vk != spec.virtual_key && !(peek_fg && matches!(vk, 27 | 0x20)) && !arrow {
         return false;
     }
 
@@ -169,9 +248,13 @@ fn dispatch_peek(st: &SharedKeyboardState, vk: i32) -> bool {
     let shift = key_down(16);
     let win = key_down(91) || key_down(92);
     let matched = spec.matches(vk, ctrl, alt, shift, win);
+    let ctrl_space_close = peek_fg && is_ctrl_space(vk, ctrl, alt, shift, win);
+    if !peek_enabled && !ctrl_space_close {
+        return false;
+    }
 
     let (command, target_fg) = if peek_fg {
-        if matched || vk == 27 {
+        if matched || vk == 27 || ctrl_space_close {
             (0usize, fg)
         } else if arrow && !ctrl && !alt && !shift && !win {
             (vk as usize, fg)
@@ -190,15 +273,18 @@ fn dispatch_peek(st: &SharedKeyboardState, vk: i32) -> bool {
         return false;
     };
 
-    if command < 3 {
+    let throttled = if command < 3 && !ctrl_space_close {
         let now = st.clock.elapsed().as_millis() as u32;
         let prev = st.last_toggle_ms.load(Ordering::Acquire);
-        if prev != 0 && now.wrapping_sub(prev) < 180 {
-            return true;
+        let throttled = prev != 0 && now.wrapping_sub(prev) < 180;
+        if !throttled {
+            st.last_toggle_ms.store(now, Ordering::Release);
         }
-        st.last_toggle_ms.store(now, Ordering::Release);
-    }
-    unsafe {
+        throttled
+    } else {
+        false
+    };
+    let handled = throttled || unsafe {
         PostMessageW(
             peek_hwnd,
             WM_PEEK_TRIGGER,
@@ -206,7 +292,12 @@ fn dispatch_peek(st: &SharedKeyboardState, vk: i32) -> bool {
             LPARAM(target_fg.0 as isize),
         )
         .is_ok()
+    };
+    if handled && ctrl_space_close {
+        st.detector.reset();
+        st.consume_space_until_up.store(true, Ordering::Release);
     }
+    handled
 }
 
 pub struct KeyboardHookService {
@@ -229,6 +320,9 @@ impl KeyboardHookService {
             search_host: AtomicIsize::new(search_hwnd.0 as isize),
             enabled: AtomicBool::new(peek_settings.enabled),
             search_enabled: AtomicBool::new(search_settings.enabled),
+            search_active: AtomicBool::new(false),
+            search_composing: AtomicBool::new(false),
+            consume_space_until_up: AtomicBool::new(false),
             explorer_type_to_search: AtomicBool::new(search_settings.explorer_type_to_search),
             navigation: AtomicBool::new(peek_settings.enable_arrow_navigation),
             recording: AtomicBool::new(false),
@@ -272,7 +366,8 @@ impl KeyboardHookService {
         let reinstall = |cur: &mut HHOOK, state: &SharedKeyboardState| unsafe {
             let need = !state.stopped.load(Ordering::Acquire)
                 && (state.enabled.load(Ordering::Acquire)
-                    || state.search_enabled.load(Ordering::Acquire));
+                    || state.search_enabled.load(Ordering::Acquire)
+                    || state.consume_space_until_up.load(Ordering::Acquire));
             if !need {
                 if !cur.0.is_null() {
                     let _ = UnhookWindowsHookEx(*cur);
@@ -357,6 +452,14 @@ impl KeyboardHookService {
         self.state.search_host.store(search_hwnd.0 as isize, Ordering::Release);
     }
 
+    pub fn set_search_active(&self, active: bool) {
+        self.state.search_active.store(active, Ordering::Release);
+    }
+
+    pub fn set_search_composing(&self, composing: bool) {
+        self.state.search_composing.store(composing, Ordering::Release);
+    }
+
     pub fn set_showing(&self, showing: bool) {
         self.state.showing.store(showing, Ordering::Release);
     }
@@ -402,5 +505,23 @@ impl KeyboardHookService {
 impl Drop for KeyboardHookService {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{consume_captured_space, AtomicBool};
+
+    #[test]
+    fn captured_space_consumes_repeats_and_release_only() {
+        let captured = AtomicBool::new(true);
+
+        assert!(consume_captured_space(&captured, 0x20, true, false));
+        assert!(!consume_captured_space(&captured, 0xA2, false, true));
+        assert!(consume_captured_space(&captured, 0x20, true, false));
+        assert!(consume_captured_space(&captured, 0x20, false, true));
+
+        assert!(!consume_captured_space(&captured, 0x20, true, false));
+        assert!(!consume_captured_space(&captured, 0x20, false, true));
     }
 }

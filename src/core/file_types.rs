@@ -481,6 +481,10 @@ impl SiblingNavigator {
         *self = Self::new(Some(self.comparer));
     }
 
+    pub fn is_custom_order(&self) -> bool {
+        self.custom_order
+    }
+
     pub fn sync_with_ordered_paths(
         &mut self,
         current: impl AsRef<Path>,

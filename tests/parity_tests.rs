@@ -425,11 +425,12 @@ mod input {
     #[test]
     fn 同目录跟随资源管理器排序切换() {
         let dir = crate::tmp();
-        let [a, b, c, temp, da, db, dc] = [
+        let [a, b, c, temp, missing, da, db, dc] = [
             "a.txt",
             "b.txt",
             "c.txt",
             "~$temp.docx",
+            "missing.txt",
             "dirA",
             "dirB",
             "dirC",
@@ -446,6 +447,7 @@ mod input {
         let ordered: &[&Path] = &[
             &c,
             &temp,
+            &missing,
             &da,
             Path::new(""),
             Path::new(" "),
@@ -460,8 +462,11 @@ mod input {
                 .total,
             3
         );
+        assert!(nav.is_custom_order());
+        assert!(!nav.current().unwrap().can_prev);
         assert_eq!(nav.step(1), Some(a.clone()));
         assert_eq!(nav.step(1), Some(b.clone()));
+        assert!(!nav.current().unwrap().can_next);
         assert_eq!(nav.try_select_existing(&a, false).unwrap().index, 1);
         assert_eq!(nav.step(-1), Some(c.clone()));
         fs::remove_file(&a).unwrap();
@@ -470,7 +475,12 @@ mod input {
         assert_eq!(nav.current().unwrap().total, 2);
         assert_eq!(nav.step(-1), Some(c.clone()));
         fs::write(&a, []).unwrap();
-        nav.sync_with_ordered_paths(&b, false, &[&c, &b, &a]);
+        let descending = nav
+            .sync_with_ordered_paths(&b, false, &[&c, &b, &a])
+            .unwrap();
+        assert!(descending.can_prev && descending.can_next);
+        assert_eq!(nav.step(-1), Some(c.clone()));
+        assert_eq!(nav.step(1), Some(b.clone()));
         fs::remove_file(&a).unwrap();
         assert_eq!(nav.step(1), None);
         assert_eq!(nav.current().unwrap().index, 1);
@@ -487,6 +497,7 @@ mod input {
             0
         );
         assert_eq!(nav.step(1), Some(b.clone()));
+        assert!(!nav.is_custom_order());
         assert!(nav.try_select_existing(&b, false).is_none());
         assert_eq!(
             nav.sync_with_ordered_paths(&c, false, &[&b, &a])
@@ -494,6 +505,7 @@ mod input {
                 .index,
             2
         );
+        assert!(!nav.is_custom_order());
         assert_eq!(nav.step(-1), Some(b.clone()));
         assert_eq!(
             nav.sync_with_ordered_paths(dc.join(""), true, &[&dc, &da.join(""), &b, &db])
@@ -501,6 +513,7 @@ mod input {
                 .total,
             3
         );
+        assert!(nav.is_custom_order());
         assert_eq!(nav.step(1), Some(da.clone()));
         assert_eq!(nav.step(1), Some(db));
         let shared = da.join("shared.txt");
@@ -509,6 +522,39 @@ mod input {
         assert_eq!(nav.step(1), Some(shared.clone()));
         assert!(nav.try_select_existing(&shared, false).is_some());
         assert_eq!(nav.step(1), Some(a));
+        nav.clear();
+        assert!(!nav.is_custom_order());
+    }
+
+    #[test]
+    fn 快览跟随文件列表的修改时间顺序() {
+        use std::fs::{File, FileTimes};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = crate::tmp();
+        let files = ["a.txt", "b.txt", "c.txt"].map(|name| dir.join(name));
+        for (path, offset) in files.iter().zip([20, 10, 30]) {
+            let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + offset);
+            File::create(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+
+        let listing = FolderInspector::inspect_direct(&*dir, "modified", true, 500);
+        let order: Vec<&Path> = listing
+            .items
+            .iter()
+            .map(|item| item.full_path.as_path())
+            .collect();
+        let [a, b, c] = files;
+        let mut nav = SiblingNavigator::default();
+        let info = nav.sync_with_ordered_paths(&a, false, &order).unwrap();
+        assert!(nav.is_custom_order());
+        assert_eq!((info.index, info.total), (1, 3));
+        assert_eq!(nav.step(-1), Some(c));
+        assert_eq!(nav.step(1), Some(a));
+        assert_eq!(nav.step(1), Some(b));
     }
 
     #[test]

@@ -11,8 +11,9 @@ use crate::native::d2d::{
 };
 use crate::native::dragdrop::start_file_drag;
 use crate::native::explorer::{
-    get_all_open_explorer_folders, get_explorer_folder_path, navigate_explorer,
-    select_path_in_explorer,
+    get_all_open_explorer_folders, get_explorer_folder_path, is_desktop_hwnd,
+    is_explorer_or_desktop_foreground, navigate_explorer, same_directory,
+    select_path_in_explorer_if_current,
 };
 use crate::native::file_dialog::{is_dialog_alive, navigate_dialog};
 use crate::native::icons::{extract_extension_icon_data_url, has_per_file_icon};
@@ -30,6 +31,7 @@ use crate::native::win32::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -37,7 +39,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, ScreenToClient, UpdateWindow, PAINTSTRUCT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetClientRect, KillTimer, LoadCursorW, PostMessageW, RegisterClassW, SetTimer,
     SetCursor, SetWindowPos, ShowWindow, CS_DROPSHADOW, HTCLIENT, IDC_ARROW, IDC_IBEAM, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
@@ -144,6 +148,11 @@ pub trait SearchCallbacks: Send + Sync {
     fn rebuild_search_index(&self);
     fn record_opened(&self, path: &str);
     fn open_preview(&self, path: &str);
+    fn open_preview_with_source(&self, path: &str, _explorer_source: Option<(HWND, bool)>) {
+        self.open_preview(path);
+    }
+    fn set_search_active(&self, _active: bool) {}
+    fn set_search_composing(&self, _composing: bool) {}
     fn open_settings(&self, section: &str);
     fn report(&self, msg: &str);
     fn is_preview_mode(&self) -> bool;
@@ -194,6 +203,7 @@ pub struct SearchHost {
     pub is_explorer_mode: bool,
     pub dialog_hwnd: HWND,
     pub explorer_hwnd: HWND,
+    prev_fg_explorer: Option<(HWND, bool)>,
     pub context_dir: String,
     pub local_entries: Vec<LocalDirEntry>,
     pub hits: Vec<SearchHit>,
@@ -217,7 +227,7 @@ pub struct SearchHost {
     file_drag_pending: Option<(usize, f32, f32)>,
     suppress_click_until: Option<Instant>,
     pending_highlight: Option<(u64, usize)>,
-    last_highlight_key: Option<(u64, usize)>,
+    highlight_seq: Arc<AtomicU64>,
     icon_loader: SearchIconLoader,
     row_icon_urls: HashMap<usize, String>,
     ext_icons: Arc<Mutex<HashMap<String, String>>>,
@@ -279,6 +289,7 @@ impl SearchHost {
             is_explorer_mode: false,
             dialog_hwnd: HWND::default(),
             explorer_hwnd: HWND::default(),
+            prev_fg_explorer: None,
             context_dir: String::new(),
             local_entries: Vec::new(),
             hits: Vec::new(),
@@ -302,7 +313,7 @@ impl SearchHost {
             file_drag_pending: None,
             suppress_click_until: None,
             pending_highlight: None,
-            last_highlight_key: None,
+            highlight_seq: Arc::new(AtomicU64::new(0)),
             icon_loader: SearchIconLoader::new(512),
             row_icon_urls: HashMap::new(),
             ext_icons: Arc::new(Mutex::new(HashMap::new())),
@@ -548,6 +559,16 @@ impl SearchHost {
         self.slice_backdrop();
     }
 
+    fn set_compact(&mut self, compact: bool) {
+        self.compact = compact;
+        self.callbacks.set_search_active(self.visible && !self.compact);
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.callbacks.set_search_composing(false);
+    }
+
     pub fn display(&mut self) {
         self.requested = true;
         self.logical_height = self.desired_logical_height();
@@ -564,6 +585,7 @@ impl SearchHost {
         } else {
             self.slice_backdrop();
         }
+        self.callbacks.set_search_active(self.visible && !self.compact);
         if self.compact {
             set_topmost(self.hwnd, true);
         } else {
@@ -582,8 +604,8 @@ impl SearchHost {
             return;
         }
         if self.compact && !self.dialog_hwnd.0.is_null() {
-            self.compact = false;
-            self.input.clear();
+            self.set_compact(false);
+            self.clear_input();
             self.scroll_y = 0.0;
             self.hits.clear();
             self.selected = -1;
@@ -592,15 +614,17 @@ impl SearchHost {
             self.run_query();
             return;
         }
+        let prev_fg_explorer = is_explorer_or_desktop_foreground();
         if self.is_explorer_mode || !self.dialog_hwnd.0.is_null() {
             self.hide();
         }
+        self.prev_fg_explorer = prev_fg_explorer;
         self.dialog_hwnd = HWND::default();
         self.is_explorer_mode = false;
-        self.compact = false;
+        self.set_compact(false);
         self.context_dir.clear();
         self.local_entries.clear();
-        self.input.clear();
+        self.clear_input();
         self.hits.clear();
         self.selected = -1;
         self.scroll_y = 0.0;
@@ -624,7 +648,7 @@ impl SearchHost {
         self.dialog_hwnd = HWND::default();
         self.explorer_hwnd = explorer;
         self.is_explorer_mode = true;
-        self.compact = false;
+        self.set_compact(false);
         let st = self.callbacks.get_state();
         self.context_dir = get_explorer_folder_path(explorer).unwrap_or_default();
         self.local_entries = if !self.context_dir.is_empty() {
@@ -640,6 +664,9 @@ impl SearchHost {
         self.selected = 0;
         self.run_query();
         self.display();
+        if self.selected == 0 && self.hits.first().is_some_and(|h| h.in_current_folder) {
+            self.schedule_highlight(0);
+        }
     }
 
     pub fn dock_dialog(&mut self, dlg: HWND, bounds: RECT, switched_folder: Option<&str>) {
@@ -669,7 +696,7 @@ impl SearchHost {
         self.dialog_hwnd = dlg;
         self.dialog_bounds = bounds;
         self.is_explorer_mode = false;
-        self.compact = true;
+        self.set_compact(true);
         self.chip_scroll_x = 0.0;
         self.chips = get_all_open_explorer_folders()
             .into_iter()
@@ -693,8 +720,8 @@ impl SearchHost {
 
     pub fn toggle_global(&mut self) {
         if self.compact && !self.dialog_hwnd.0.is_null() {
-            self.compact = false;
-            self.input.clear();
+            self.set_compact(false);
+            self.clear_input();
             self.filter = "all".into();
             self.scroll_y = 0.0;
             self.run_query();
@@ -738,6 +765,11 @@ impl SearchHost {
     }
 
     pub fn hide(&mut self) {
+        let was_visible = std::mem::replace(&mut self.visible, false);
+        self.set_compact(false);
+        self.input.handle_ime_end();
+        self.callbacks.set_search_composing(false);
+        self.highlight_seq.fetch_add(1, Ordering::AcqRel);
         self.icon_loader.cancel_pending();
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_DEBOUNCE);
@@ -745,10 +777,10 @@ impl SearchHost {
             let _ = KillTimer(self.hwnd, TIMER_CARET);
         }
         self.requested = false;
-        self.compact = false;
         self.is_explorer_mode = false;
         self.dialog_hwnd = HWND::default();
         self.explorer_hwnd = HWND::default();
+        self.prev_fg_explorer = None;
         self.context_dir.clear();
         self.local_entries.clear();
         self.hits.clear();
@@ -761,14 +793,12 @@ impl SearchHost {
         self.drag_active = false;
         self.file_drag_pending = None;
         self.pending_highlight = None;
-        self.last_highlight_key = None;
         self.user_moved = false;
         self.input.focused = false;
-        if self.visible {
+        if was_visible {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
-            self.visible = false;
             self.resources.capture.clear_screen_snapshot();
             if let Some(ref mut r) = self.renderer {
                 r.backdrop.clear();
@@ -790,6 +820,8 @@ impl SearchHost {
     }
 
     pub fn run_query(&mut self) {
+        self.highlight_seq.fetch_add(1, Ordering::AcqRel);
+        self.pending_highlight = None;
         self.icon_loader.cancel_pending();
         self.revision = self.revision.wrapping_add(1);
         let ver = self.revision;
@@ -895,17 +927,41 @@ impl SearchHost {
         if !self.is_explorer_mode || !self.visible || self.compact {
             return;
         }
-        if !self.hits.get(row).is_some_and(|h| h.in_current_folder) {
+        self.highlight_seq.fetch_add(1, Ordering::AcqRel);
+        self.pending_highlight = None;
+        if self.hits.get(row).is_some_and(|h| h.in_current_folder) {
+            self.pending_highlight = Some((self.revision, row));
+            unsafe {
+                SetTimer(self.hwnd, TIMER_HIGHLIGHT, 40, None);
+            }
+        }
+    }
+
+    fn dispatch_highlight(&mut self) {
+        let Some((revision, row)) = self.pending_highlight.take() else {
+            return;
+        };
+        if revision != self.revision || self.selected != row as isize
+            || !self.is_explorer_mode || !self.visible || self.compact
+        {
             return;
         }
-        let key = (self.revision, row);
-        if self.last_highlight_key == Some(key) {
+        let Some(hit) = self.hits.get(row).filter(|h| h.in_current_folder) else {
             return;
-        }
-        self.pending_highlight = Some(key);
-        unsafe {
-            SetTimer(self.hwnd, TIMER_HIGHLIGHT, 40, None);
-        }
+        };
+
+        let raw = self.explorer_hwnd.0 as isize;
+        let is_desktop = is_desktop_hwnd(self.explorer_hwnd);
+        let path = hit.full_path.clone();
+        let highlight_seq = self.highlight_seq.clone();
+        let seq = highlight_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let _ = std::thread::Builder::new()
+            .name("Lite2alls.SearchSync".into())
+            .spawn(move || {
+                select_path_in_explorer_if_current(
+                    HWND(raw as *mut _), is_desktop, &path, &highlight_seq, seq,
+                );
+            });
     }
 
     fn ensure_row_visible(&mut self, idx: usize) {
@@ -917,6 +973,14 @@ impl SearchHost {
                     self.scroll_y = (self.scroll_y + (rr.bottom - clip.bottom)).clamp(0.0, self.regions.max_scroll);
                 }
             }
+        }
+    }
+
+    pub fn trigger_preview_selected(&mut self) {
+        if self.visible && !self.compact && !self.input.is_composing() && self.selected >= 0
+            && owns_window(self.hwnd, get_foreground_window())
+        {
+            self.execute_action("preview", self.selected as usize);
         }
     }
 
@@ -963,15 +1027,33 @@ impl SearchHost {
                 self.hide();
             }
             "preview" => {
+                if !Path::new(&path).exists() {
+                    self.show_toast("无法预览该项目");
+                    return;
+                }
+                let explorer_source = if self.is_explorer_mode {
+                    (hit.in_current_folder && !self.explorer_hwnd.0.is_null())
+                        .then(|| (self.explorer_hwnd, is_desktop_hwnd(self.explorer_hwnd)))
+                } else if self.dialog_hwnd.0.is_null() {
+                    self.prev_fg_explorer.filter(|(exp, _)| {
+                        let parent = Path::new(&path).parent().and_then(Path::to_str);
+                        get_explorer_folder_path(*exp)
+                            .as_deref()
+                            .zip(parent)
+                            .is_some_and(|(dir, parent)| same_directory(dir, parent))
+                    })
+                } else {
+                    None
+                };
                 self.hide();
-                self.callbacks.open_preview(&path);
+                self.callbacks.open_preview_with_source(&path, explorer_source);
             }
             "open" => {
                 if !self.dialog_hwnd.0.is_null() {
                     let dlg = self.dialog_hwnd;
                     let is_folder = hit.kind == "folder";
-                    self.compact = true;
-                    self.input.clear();
+                    self.set_compact(true);
+                    self.clear_input();
                     self.hits.clear();
                     self.selected = -1;
                     self.scroll_y = 0.0;
@@ -1035,7 +1117,7 @@ impl SearchHost {
         }
         if !self.dialog_hwnd.0.is_null() {
             if fg == self.dialog_hwnd {
-                self.compact = true;
+                self.set_compact(true);
                 self.display();
             } else if self.callbacks.get_state().search.close_on_blur {
                 self.hide();
@@ -1218,7 +1300,7 @@ impl SearchHost {
                     draw_line(&rt, 12.0, list_bottom, w_dip - 12.0, list_bottom, palette.divider, 1.0);
                     draw_text(
                         &rt,
-                        "↑↓ 选择    Enter 打开    Ctrl+Enter 定位    Ctrl+P 快览    Tab 筛选    Esc 关闭",
+                        "↑↓ 选择    Enter 打开    Ctrl+Space 快览    Ctrl+Enter 定位    Tab 筛选    Esc 关闭",
                         rect_f(14.0, list_bottom, w_dip - 28.0, 30.0),
                         palette.text_muted,
                         11.0,
@@ -1596,16 +1678,7 @@ impl SearchHost {
                         unsafe {
                             let _ = KillTimer(self.hwnd, TIMER_HIGHLIGHT);
                         }
-                        if let Some((ver, row)) = self.pending_highlight.take() {
-                            if ver == self.revision && self.is_explorer_mode && self.visible {
-                                if let Some(h) = self.hits.get(row) {
-                                    if h.in_current_folder {
-                                        self.last_highlight_key = Some((ver, row));
-                                        let _ = select_path_in_explorer(self.explorer_hwnd, false, &h.full_path);
-                                    }
-                                }
-                            }
-                        }
+                        self.dispatch_highlight();
                     }
                     TIMER_CARET => {
                         if self.visible && !self.compact {
@@ -1642,11 +1715,13 @@ impl SearchHost {
             }
             WM_IME_STARTCOMPOSITION => {
                 self.input.handle_ime_start(self.hwnd, scale as f64);
+                self.callbacks.set_search_composing(true);
                 self.invalidate();
                 Some(LRESULT(0))
             }
             WM_IME_COMPOSITION => {
                 let changed = self.input.handle_ime_composition(self.hwnd, lparam.0, scale as f64);
+                self.callbacks.set_search_composing(self.input.is_composing());
                 if changed {
                     self.schedule_query(true);
                 } else {
@@ -1656,6 +1731,7 @@ impl SearchHost {
             }
             WM_IME_ENDCOMPOSITION => {
                 self.input.handle_ime_end();
+                self.callbacks.set_search_composing(false);
                 self.invalidate();
                 Some(LRESULT(0))
             }
@@ -1725,6 +1801,16 @@ impl SearchHost {
                                 self.execute_action("preview", self.selected as usize);
                             }
                             return Some(LRESULT(0));
+                        }
+                        0x20 if ctrl && !shift => {
+                            let other_modifier = unsafe {
+                                [VK_MENU, VK_LWIN, VK_RWIN].iter()
+                                    .any(|vk| GetKeyState(vk.0 as i32) < 0)
+                            };
+                            if !other_modifier {
+                                self.trigger_preview_selected();
+                                return Some(LRESULT(0));
+                            }
                         }
                         0x43 if ctrl && !self.input.has_selection() => {
                             if self.selected >= 0 {
@@ -1835,8 +1921,8 @@ impl SearchHost {
                         return Some(LRESULT(0));
                     }
                     if self.regions.compact_expand_rect.is_some_and(|r| pt_in_rect(r, x, y)) || true {
-                        self.compact = false;
-                        self.input.clear();
+                        self.set_compact(false);
+                        self.clear_input();
                         self.filter = "all".into();
                         self.run_query();
                         self.display();
@@ -1864,7 +1950,10 @@ impl SearchHost {
                             self.execute_action("preview", idx);
                             return Some(LRESULT(0));
                         }
-                        self.selected = idx as isize;
+                        if self.selected != idx as isize {
+                            self.selected = idx as isize;
+                            self.schedule_highlight(idx);
+                        }
                         self.file_drag_pending = Some((idx, x, y));
                         unsafe {
                             SetCapture(self.hwnd);
